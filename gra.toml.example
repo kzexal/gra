@@ -1,0 +1,65 @@
+# gra — example configuration
+# Copy to gra.toml and adjust. Every value is optional (defaults shown).
+# Env overrides: GRA_BOT_TOKEN, GRA_DB_PATH, GRA_TICK_SECS, GRA_LOG_LEVEL,
+#                GRA_ALLOWED_USER_IDS, GRA_CONFIG
+
+# Telegram bot token from @BotFather (required unless GRA_BOT_TOKEN is set)
+bot_token = ""
+
+# SQLite database path or file: URI (e.g. "file:/data/gra.db?mode=rwc")
+db_path = "gra.db"
+
+# Scheduler wake-up interval (seconds)
+tick_secs = 15
+
+# Pause between Instagram paginated requests (milliseconds)
+ig_delay_ms = 1200
+
+# Extra pause between API calls within one account check (seconds)
+ig_extra_delay_secs = 2
+
+# Outbound HTTP timeout (seconds)
+http_timeout_secs = 60
+
+# Parallel account checks
+max_concurrent_checks = 2
+
+# Log level: trace | debug | info | warn | error
+log_level = "info"
+
+# Optional log file (rotated daily, 7 kept). Empty = stderr only.
+log_file = "gra.log"
+
+# Telegram user-id allowlist; empty = everyone. Set for a private instance.
+allowed_user_ids = []
+
+# Defaults applied to accounts users add through the bot
+default_interval_secs = 1800   # 30m; 5m/10m/15m/30m/1h/2h/6h/12h/1d presets in bot
+default_send_posts = true
+default_send_stories = true
+default_send_videos = true
+default_track_followers = true
+
+# Delivery caps
+max_send_per_check = 5
+media_group_size = 10
+max_follow_list = 60
+
+# API bases (usually leave as-is; overridable for tests / local Bot API server)
+tg_base_url = "https://api.telegram.org"
+ig_base_url = "https://www.instagram.com"
+
+# --- Optional: server-owner global resources -------------------------------
+# Global cookie sets: used as the fallback for accounts without user cookies
+# (shown as 🌐 in the bot). Cookies can be 'k=v; k2=v2', cookies.txt content,
+# or file:./path to a file.
+# [[cookie_sets]]
+# name = "owner"
+# cookies = "sessionid=...; csrftoken=...; ds_user_id=..."
+# ua = "Mozilla/5.0 ..."
+
+# Global accounts: a server-owner catalog (NOT shown in the bot; managed via
+# `gra global add|list` or this config). Useful for reference/tooling.
+# [[global_accounts]]
+# username = "heyhelen_asmr"
+# interval_secs = 1800

@@ -1,0 +1,36 @@
+[package]
+name = "gra"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Instagram -> Telegram bridge daemon: track accounts, download new posts & stories, send them to your chat via a Telegram bot"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/maxylev/gra"
+keywords = ["instagram", "telegram", "bot", "tracker", "daemon"]
+categories = ["command-line-utilities", "web-programming::http-client"]
+exclude = [".github", ".gra-test", "Dockerfile", ".dockerignore", "gra.toml", "gra.toml.example", "tests/live.rs"]
+
+[dependencies]
+anyhow = "1.0.104"
+chrono = "0.4.45"
+clap = { version = "4.6.6", features = ["derive"] }
+instagram = "0.2.3"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+toml = "1.1.4"
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+wreq = { version = "6.0.0-rc.29", features = ["multipart", "json", "query"] }
+wreq-util = "3.0.0-rc"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+wiremock = "0.6.5"
+
+[profile.release]
+lto = true
+strip = true
