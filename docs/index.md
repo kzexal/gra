@@ -22,19 +22,19 @@ features:
     details: New posts, reels and stories are downloaded and sent to your chat as media — no browser, no manual checking.
   - icon: 📊
     title: Statistics & trends
-    details: Follower, following and post counts are recorded on every check, with deltas, history and sparkline trend charts.
+    details: Follower, following and post counts are recorded as they change, with deltas, history and sparkline trend charts.
   - icon: 👥
     title: Multi-user
-    details: Many Telegram chats, many accounts each, fully isolated. Every user brings their own Instagram cookies via the bot.
+    details: Many Telegram chats, many accounts each, fully isolated. Every user manages their own Instagram cookies in the bot.
   - icon: 🔑
     title: Cookie sets
-    details: Named, switchable cookie sets per user; link the right one to the right account (e.g. for private profiles) — or rely on the server's global fallback.
+    details: Named cookie sets with a default per user; link the right one to the right account (e.g. for private profiles), or rely on the server's shared fallback.
   - icon: 🐳
     title: Tiny & self-hosted
-    details: A single Rust binary (~9 MB) or a minimal Alpine Docker image. SQLite storage, everything configurable.
+    details: A single Rust binary or a minimal Alpine Docker image with SQLite storage.
   - icon: 🧩
-    title: Zero hard-coding
-    details: Server-side behaviour comes from a TOML config, environment variables and CLI flags. Nothing is baked in.
+    title: Configurable
+    details: Server-side behaviour comes from a validated TOML config, environment variables and CLI flags.
 ---
 
 <div class="home-section">
@@ -83,6 +83,7 @@ New media is downloaded and re-uploaded to Telegram with captions, stats and lin
 |---------|---------|
 | `/accounts` | your tracked accounts |
 | `/add` | track a new account (name, link, or from your following) |
+| `/login` | add Instagram cookies |
 | `/stats` | follower & post statistics with trend charts |
 | `/settings` | per-account interval and delivery toggles |
 | `/cookies` | manage your Instagram cookie sets |
@@ -103,7 +104,7 @@ bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
 gra
 ```
 
-Message your bot: `/start`, `/login` with your cookies, `/add someuser` — done.
+Message your bot: `/start`, `/login` with your cookies, `/add natgeo`, and you're done.
 
 <div align="center" style="margin-top: 24px">
 

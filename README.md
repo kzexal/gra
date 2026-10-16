@@ -6,15 +6,14 @@ Track Instagram accounts from a Telegram bot: **new posts & stories are
 downloaded and delivered straight to your chat**, and follower/following/post
 counts are recorded over time for statistics.
 
-- Multi-user: many Telegram chats, many accounts per user, all isolated.
-- Every user brings their own Instagram cookies via the bot (`/login`) — used
-  for stories, private profiles and listing your following.
-- Per-account polling frequency and delivery toggles, configurable in the bot.
-- SQLite storage (path configurable — mount a volume, use a `file:` URI).
-- No hard-coding: everything server-side is config via TOML / env / CLI.
-- Uses the [`instagram`](https://crates.io/crates/instagram) crate for scraping
-  (wreq with Chrome TLS emulation) and a minimal Telegram client on the same
-  HTTP stack.
+- Multi-user: many Telegram chats, many accounts per chat, fully isolated.
+- Each user manages named Instagram cookie sets in the bot (`/login`,
+  `/cookies`) — needed for stories, private profiles and the following list.
+- Per-account check interval, delivery toggles and cookie choice, all in the bot.
+- SQLite storage; plain path or `file:` URI.
+- Server-side settings come from TOML, environment variables and CLI flags.
+- Scraping via the [`instagram`](https://crates.io/crates/instagram) crate
+  (wreq with Chrome TLS emulation); a minimal Telegram client on the same stack.
 
 > Unofficial, not affiliated with Instagram or Meta. Use only to archive and
 > watch content you are allowed to access, and respect Instagram's Terms of
@@ -22,200 +21,150 @@ counts are recorded over time for statistics.
 
 **Full documentation: [maxylev.github.io/gra](https://maxylev.github.io/gra/)**
 
----
-
 ## Install
 
 ```sh
 cargo install gra
 ```
 
-or run the Docker image (Alpine, ~12 MB binary):
+or run the Docker image:
 
 ```sh
-docker run --rm -v "$PWD/data:/data" \
-  ghcr.io/maxylev/gra:latest \
-  --bot-token <TOKEN>
+docker run -d --name gra -v "$PWD/data:/data" -e GRA_BOT_TOKEN="<TOKEN>" \
+  --restart unless-stopped ghcr.io/maxylev/gra:latest
 ```
 
 ## Quick start
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
-2. Write a config file:
+2. Create `gra.toml` (see [`gra.toml.example`](gra.toml.example) for every option):
 
-```toml
-# gra.toml
-bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
-db_path   = "gra.db"
-```
+   ```toml
+   bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+   db_path   = "gra.db"
+   allowed_user_ids = [11111111]   # recommended: only you can use the bot
+   ```
 
-3. Run `gra` and message your bot:
+3. Run `gra` and message your bot: `/start`, `/login` (cookies, optional),
+   `/add natgeo`.
 
-```
-/start        — main menu
-/add          — track an account (e.g. follow your favorite artist)
-/login        — paste your Instagram cookies (unlocks stories & your following list)
-/stats        — follower & post statistics
-/settings     — per-account interval and toggles
-```
+New posts and stories are then delivered automatically.
 
-That's it. New posts and stories are delivered to your chat automatically.
+## Bot commands
 
-## Bot features
+| Command     | What it does |
+|-------------|--------------|
+| `/start`    | Main menu |
+| `/accounts` | Tracked accounts (tap one for stats, settings, pause, remove) |
+| `/add`      | Track an account: `/add name`, `@name`, a profile or `t.me` link |
+| `/remove`   | Stop tracking an account |
+| `/stats`    | Followers / following / posts with deltas and trend charts |
+| `/settings` | Per-account interval (5m → 1d), posts/stories/videos/stats toggles, cookie set |
+| `/defaults` | Interval and toggles for accounts you add later |
+| `/login`    | Add cookies: `k=v; …` string, `cookies.txt` file, or a browser cookie table |
+| `/cookies`  | Cookie sets: choose the default ⭐, rename, delete |
+| `/whoami`   | Your configuration |
+| `/cancel`   | Abort the current input step |
 
-| Command    | What it does |
-|------------|--------------|
-| `/start`   | Main menu with buttons |
-| `/accounts`| List tracked accounts (tap to manage: stats, settings, pause, remove) |
-| `/add`     | Track a new account by username or profile link |
-| `/remove`  | Stop tracking |
-| `/stats`   | Follower / following / posts counts with deltas, history and trend charts |
-| `/settings`| Per-account check interval (5m → 1d), what gets delivered (posts, stories, videos), and which cookie set to use |
-| `/cookies` | Manage your Instagram cookie sets (add, rename, delete; globals 🌐 read-only) |
-| `/login`   | Quick-add cookies (string, cookies.txt file, or browser table) |
-| `/defaults`| Defaults applied to accounts you add later |
-| `/whoami`  | Your configuration summary |
+Behaviour:
 
-Notes:
-
-- **Stories** need cookies from an Instagram account that *follows* the target.
-- **Cookie sets**: each login asks for a distinguishable name (or auto
-  `default`, `default 2`, …); sets can be renamed in `/cookies`, and a private
-  account can be linked to a specific set via `⚙️ Settings → 🔑 Cookies`.
-  Without any cookies, tracked accounts fall back to the server's **global**
-  sets, then anonymous.
-- **Global accounts** are a server-owner catalog, added via the config or
-  `gra global add|list` CLI. They are **not** shown in the bot — every user
-  only sees the accounts they added or subscribed to.
-- Only **new content** is delivered (no backfill): a post made after you add
-  the account is picked up at the next check.
-- **Statistics** are recorded on every check — the longer an account is
-  tracked, the richer the trend lines in `/stats`.
-- Media is downloaded and re-uploaded to Telegram; nothing is kept on disk.
+- Only **new** content is delivered (no backfill), oldest first, at most
+  `max_send_per_check` posts per check — the rest follow on the next check.
+- **Stories** need cookies of an Instagram account that can see them.
+- **Cookies** per account: *Auto* (your ⭐ default set, else the server's 🌐
+  set, else anonymous), *None* (anonymous), or a specific set.
+- With **videos** off (or media too large for Telegram), the caption and link
+  are delivered instead of the file.
+- **Statistics** store one row per change of the counters.
+- A failing account is reported once when it starts failing, then retried on
+  its normal interval.
 
 ## Configuration
 
-Everything server-side is configurable; nothing is hard-coded. Merge order:
-**defaults ← `gra.toml` (or `--config`) ← env (`GRA_*`) ← CLI flags**.
+Precedence: **defaults ← config file ← environment ← CLI flags**. The config
+file is `--config`/`GRA_CONFIG`, else `./gra.toml` if it exists; unknown keys
+are rejected.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `bot_token` | — | Telegram bot token (env `GRA_BOT_TOKEN`) |
-| `db_path` | `gra.db` | SQLite path or `file:` URI (env `GRA_DB_PATH`) |
-| `tick_secs` | `15` | Scheduler wake-up interval |
-| `ig_delay_ms` | `1200` | Pause between Instagram paginated requests |
-| `ig_extra_delay_secs` | `2` | Pause between API calls within one check |
-| `http_timeout_secs` | `60` | Outbound HTTP timeout |
-| `max_concurrent_checks` | `2` | Parallel account checks |
-| `log_level` | `info` | tracing level (env `GRA_LOG_LEVEL`) |
-| `log_file` | (empty) | Optional log file, rotated daily (7 kept); empty = stderr only |
-| `allowed_user_ids` | `[]` | Telegram allowlist; empty = everyone (env `GRA_ALLOWED_USER_IDS` = `1,2,3`) |
-| `default_interval_secs` | `1800` | Default poll interval for new accounts |
-| `default_send_posts` | `true` | Default: deliver posts |
-| `default_send_stories` | `true` | Default: deliver stories |
-| `default_send_videos` | `true` | Default: deliver videos |
-| `default_track_followers` | `true` | Default: record counts |
-| `max_send_per_check` | `5` | Max media items delivered per account per check |
-| `media_group_size` | `10` | Max items per Telegram album |
-| `max_follow_list` | `60` | Max entries of "your following" shown in the bot |
-| `tg_base_url` | `https://api.telegram.org` | Telegram API base (local server support) |
-| `ig_base_url` | `https://www.instagram.com` | Instagram API base (tests) |
-| `cookie_sets` | `[]` | Global cookie sets shared by all users (`name`, `cookies` — supports `file:./path` —, `ua`) |
-| `global_accounts` | `[]` | Accounts any user can subscribe to with one tap (`username`, `interval_secs`) |
+| `bot_token` | — | Telegram bot token (`GRA_BOT_TOKEN`, `--bot-token`) |
+| `db_path` | `gra.db` | SQLite path or `file:` URI (`GRA_DB_PATH`, `--db-path`) |
+| `tick_secs` | `15` | How often due accounts are looked up (`GRA_TICK_SECS`) |
+| `ig_delay_ms` | `1200` | Pause between paginated Instagram requests |
+| `http_timeout_secs` | `60` | Timeout for Instagram requests |
+| `max_concurrent_checks` | `2` | Accounts checked in parallel |
+| `log_level` | `info` | Tracing filter, e.g. `gra=debug,info` (`GRA_LOG_LEVEL`; `RUST_LOG` wins) |
+| `log_file` | none | Log file rotated daily, 7 kept (`GRA_LOG_FILE`) |
+| `allowed_user_ids` | `[]` | Telegram user allowlist; empty = everyone (`GRA_ALLOWED_USER_IDS=1,2`) |
+| `default_interval_secs` | `1800` | Interval for new users' accounts (≥ 60) |
+| `default_send_posts` / `_stories` / `_videos` | `true` | New users' delivery defaults |
+| `default_track_stats` | `true` | New users' stats default |
+| `max_send_per_check` | `5` | Posts delivered per account per check |
+| `media_group_size` | `10` | Items per Telegram album (2-10) |
+| `max_follow_list` | `60` | Entries loaded from your following list |
+| `tg_base_url` | `https://api.telegram.org` | Bot API base (e.g. a local Bot API server) |
+| `ig_base_url` | `https://www.instagram.com` | Instagram base (tests) |
+| `cookie_sets` | `[]` | Server-owner 🌐 cookie sets: `name`, `cookies` (or `file:<path>`), `ua` |
 
-Example with a remote/mounted database:
+Global cookie sets are synced on startup: changed sets are updated and sets
+removed from the config are deleted.
 
-```toml
-bot_token = "123456:..."
-db_path   = "file:/data/gra.db?mode=rwc"   # or a network mount path
-log_level = "info"
-allowed_user_ids = [11111111, 22222222]
+## `gra doctor`
 
-[[cookie_sets]]                              # server-owner cookies
-name = "owner"
-cookies = "sessionid=...; csrftoken=...; ds_user_id=..."
-ua = "Mozilla/5.0 ..."
-
-[[global_accounts]]                          # one-tap subscribe for everyone
-username = "heyhelen_asmr"
-interval_secs = 1800
-```
-
-Global sets and accounts are seeded into the database on startup
-(idempotent) — re-running the daemon with an updated config refreshes them.
-
-### `gra global add|list`
-
-Server-owner catalog of global accounts (seeded into the database, not shown
-in the bot):
+Check cookies and/or a profile without starting the daemon (exit code 1 on failure):
 
 ```sh
-gra global add heyhelen_asmr --interval 1800
-gra global list
-```
-
-### `gra doctor`
-
-Quick connectivity check before running the daemon:
-
-```sh
-gra doctor --cookies "sessionid=...; csrftoken=..." --username someuser
-gra doctor --cookies cookies.txt --user-agent "Mozilla/5.0 ..."
+gra doctor --cookies file:./cookies.txt --username natgeo
+gra doctor --cookies "sessionid=...; csrftoken=...; ds_user_id=..." --user-agent "Mozilla/5.0 ..."
 ```
 
 ## Docker
 
 ```sh
-# build locally
 docker build -t gra:local .
-
-# run with a persistent volume
-docker run -d --name gra \
-  -v "$PWD/data:/data" \
-  -e GRA_BOT_TOKEN="123456:..." \
-  --restart unless-stopped \
-  ghcr.io/maxylev/gra:latest
+docker run -d --name gra -v "$PWD/data:/data" -e GRA_BOT_TOKEN="123456:..." gra:local
 ```
 
-The image runs as a non-root user (`10001`); make the volume writable if
-needed: `chown -R 10001 data`.
+The image runs as uid `10001` with the database at `/data/gra.db`; make a
+mounted host directory writable with `chown -R 10001 data`. To use a config
+file, mount it and point `GRA_CONFIG` at it.
 
 ## Development
 
 ```sh
-cargo test                 # unit + wiremock integration tests (no network)
-GRA_LIVE_COOKIES='...' cargo test --test live -- --ignored   # real Instagram
+cargo test                                   # unit + wiremock end-to-end tests, no network
 cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+GRA_LIVE_COOKIES='file:./cookies.txt' cargo test --test live -- --ignored --nocapture
 ```
 
-Release is automated via GitHub Actions: pushing a `v*` tag publishes to
-[crates.io](https://crates.io) (`cargo install gra`) and pushes a multi-arch
-Docker image to GHCR. Set the `CARGO_REGISTRY_TOKEN` secret in your repo.
+Pushing a `v*` tag publishes the crate to crates.io and a multi-arch image to
+GHCR (requires the `CARGO_REGISTRY_TOKEN` secret).
 
-## How it works
+## Architecture
 
-```
-┌──────────────┐   long polling    ┌────────────┐
-│ Telegram bot │◄─────────────────►│            │
-│  (buttons)   │                   │   gra      │
-└──────────────┘   posts/stories   │  daemon    │
-┌──────────────┐◄─────────────────►│            │
-│  Instagram   │  profile/feed/    │  (tokio)   │
-│    API       │  stories/follows  │            │
-└──────────────┘                   └─────┬──────┘
-                                         │ SQLite
-```
+| Module | Responsibility |
+|--------|----------------|
+| `bot` | Long polling, per-chat ordered handling, commands, typed callbacks, input flows, views |
+| `poller` | Scheduler: profile + stats → new posts → new stories → download → deliver |
+| `ig` | Instagram session, following list, size-capped downloads, cookie parsing |
+| `tg` | Bot API client with retries, flood-control handling and multipart uploads |
+| `db` | SQLite schema (`users`, `cookie_sets`, `accounts`, `stats`, `delivered`) |
+| `config` | CLI / env / TOML merging and validation |
+| `state` | Expiring per-chat conversation state |
+| `render` | HTML message builders |
 
-- `bot` — Telegram update loop, commands, flows and inline keyboards
-- `poller` — scheduler; checks each due account: profile stats → new posts →
-  new stories → download → send to the owner's chat (dedup via `delivered`)
-- `ig` — Instagram session over the `instagram` crate + friendships extension
-- `tg` — minimal Telegram Bot API client (multipart uploads, HTML formatting)
-- `db` — SQLite schema: `users`, `accounts`, `stats`, `delivered`
+The database schema is versioned; databases created by earlier releases are
+rejected with a clear error — start with a fresh `db_path`.
 
-## Security notes
+## Security
 
-- Instagram cookies are stored **only in your local database** and are sent
-  only to Instagram. Never share them, and restrict access to the bot with
-  `allowed_user_ids` if you run a public instance.
-- The bot token is read from config/env/CLI only — it is never embedded.
+- Cookies are stored in your SQLite database and sent only to Instagram.
+  Restrict a public bot with `allowed_user_ids` and protect the database file.
+- The bot token never appears in logs or error messages.
+- Everything users can trigger is checked for ownership (accounts, cookie sets)
+  and validated (intervals, usernames, file sizes).
+
+## License
+
+MIT

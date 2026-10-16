@@ -1,778 +1,769 @@
-//! End-to-end tests with mocked Telegram + Instagram APIs (wiremock).
+//! End-to-end tests against mocked Telegram and Instagram APIs (wiremock).
 
+use gra::bot::Bot;
 use gra::config::Config;
-use gra::db::{AccountSettings, Db};
-use gra::ig::IgSession;
-use gra::state::State;
+use gra::db::{CookieChoice, Db, DueAccount, Settings, Toggle, User};
+use gra::ig::{Credentials, IgSession};
 use gra::tg::Tg;
-use gra::{bot, fmt, poller};
+use gra::{poller, render, unix_now};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TOKEN: &str = "TESTTOKEN";
 const CHAT: i64 = 42;
+const FROM: i64 = 7;
+const JPEG: [u8; 7] = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
 
-fn cfg(tg_base: &str, ig_base: &str) -> Config {
-    Config {
-        bot_token: TOKEN.to_string(),
-        tg_base_url: tg_base.to_string(),
-        ig_base_url: ig_base.to_string(),
-        tick_secs: 60,
-        http_timeout_secs: 10,
-        ig_delay_ms: 0,
-        max_send_per_check: 5,
-        media_group_size: 10,
-        ..Config::default()
+struct Harness {
+    tg_server: MockServer,
+    ig_server: MockServer,
+    db: Arc<Db>,
+    tg: Arc<Tg>,
+    cfg: Arc<Config>,
+    bot: Bot,
+    update_id: AtomicI64,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        Self::with_config(|_| {}).await
+    }
+
+    async fn with_config(tweak: impl FnOnce(&mut Config)) -> Self {
+        let tg_server = MockServer::start().await;
+        let ig_server = MockServer::start().await;
+        mount_telegram(&tg_server).await;
+        let mut cfg = Config {
+            bot_token: TOKEN.into(),
+            tg_base_url: tg_server.uri(),
+            ig_base_url: ig_server.uri(),
+            http_timeout_secs: 10,
+            ig_delay_ms: 0,
+            ..Config::default()
+        };
+        tweak(&mut cfg);
+        cfg.validate(true).unwrap();
+        let cfg = Arc::new(cfg);
+        let db = Db::open(":memory:").unwrap();
+        let tg = Arc::new(Tg::new(TOKEN, &cfg.tg_base_url).unwrap());
+        let bot = Bot::new(db.clone(), tg.clone(), cfg.clone());
+        Self {
+            tg_server,
+            ig_server,
+            db,
+            tg,
+            cfg,
+            bot,
+            update_id: AtomicI64::new(1),
+        }
+    }
+
+    async fn update(&self, body: Value) {
+        let mut update = body;
+        update["update_id"] = json!(self.update_id.fetch_add(1, Ordering::SeqCst));
+        self.bot
+            .handle_update(serde_json::from_value(update).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn text(&self, text: &str) {
+        self.update(json!({ "message": {
+            "message_id": 10, "chat": { "id": CHAT }, "from": { "id": FROM }, "text": text
+        }}))
+        .await;
+    }
+
+    async fn press(&self, data: impl ToString) {
+        self.update(json!({ "callback_query": {
+            "id": "cq", "from": { "id": FROM },
+            "message": { "message_id": 5, "chat": { "id": CHAT } },
+            "data": data.to_string()
+        }}))
+        .await;
+    }
+
+    /// `/login`, paste cookies, skip the User-Agent step.
+    async fn login(&self, cookies: &str) {
+        self.text("/login").await;
+        self.text(cookies).await;
+        self.text("skip").await;
+    }
+
+    async fn user(&self) -> User {
+        self.db
+            .get_or_create_user(CHAT, FROM, 1800, all_on())
+            .await
+            .unwrap()
+    }
+
+    /// JSON bodies sent to a Telegram method, oldest first.
+    async fn sent(&self, tg_method: &str) -> Vec<Value> {
+        self.tg_server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path().ends_with(&format!("/{tg_method}")))
+            .map(|r| serde_json::from_slice(&r.body).unwrap_or(Value::Null))
+            .collect()
+    }
+
+    async fn count(&self, tg_method: &str) -> usize {
+        self.sent(tg_method).await.len()
+    }
+
+    async fn last_text(&self, tg_method: &str) -> String {
+        let last = self.sent(tg_method).await.pop().expect("no such request");
+        last["text"].as_str().unwrap_or_default().to_string()
+    }
+
+    async fn last_keyboard(&self, tg_method: &str) -> String {
+        let last = self.sent(tg_method).await.pop().expect("no such request");
+        last["reply_markup"].to_string()
+    }
+
+    async fn check(&self, account_id: i64) -> anyhow::Result<()> {
+        let due = self
+            .db
+            .due_accounts(i64::MAX / 2)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.account.id == account_id)
+            .expect("account is due");
+        poller::check_account(&self.db, &self.tg, &self.cfg, &due).await
+    }
+
+    async fn ig_get(&self, ig_path: &str, body: Value) {
+        Mock::given(method("GET"))
+            .and(path(ig_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&self.ig_server)
+            .await;
+    }
+
+    async fn ig_profile(&self, username: &str, id: &str, followers: i64) {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/users/web_profile_info/"))
+            .and(query_param("username", username))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(profile_json(username, id, followers)),
+            )
+            .mount(&self.ig_server)
+            .await;
+    }
+
+    async fn ig_media(&self, media_path: &str) {
+        Mock::given(method("GET"))
+            .and(path(media_path))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(JPEG.to_vec()))
+            .mount(&self.ig_server)
+            .await;
+    }
+
+    async fn ig_following(&self, ds_user_id: &str, users: Value) {
+        self.ig_get(
+            &format!("/api/v1/friendships/{ds_user_id}/following/"),
+            json!({ "users": users, "big_list": false }),
+        )
+        .await;
+    }
+
+    fn media_url(&self, media_path: &str) -> String {
+        format!("{}{media_path}", self.ig_server.uri())
     }
 }
 
-fn tg_ok_message() -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_json(json!({
-        "ok": true,
-        "result": { "message_id": 1, "chat": { "id": CHAT } }
-    }))
+fn all_on() -> Settings {
+    Settings {
+        send_posts: true,
+        send_stories: true,
+        send_videos: true,
+        track_stats: true,
+    }
 }
 
-async fn mount_tg(server: &MockServer) {
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/getMe")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "ok": true, "result": { "id": 1, "is_bot": true, "first_name": "t", "username": "t" }
-        })))
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/deleteWebhook")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": true})))
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/setMyCommands")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": true})))
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/getUpdates")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": []})))
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/sendMessage")))
-        .respond_with(tg_ok_message())
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/sendPhoto")))
-        .respond_with(tg_ok_message())
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/sendVideo")))
-        .respond_with(tg_ok_message())
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/sendMediaGroup")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "ok": true, "result": [{ "message_id": 1, "chat": { "id": CHAT } }]
-        })))
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/editMessageText")))
-        .respond_with(tg_ok_message())
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/editMessageReplyMarkup")))
-        .respond_with(tg_ok_message())
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/answerCallbackQuery")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": true})))
-        .mount(server)
-        .await;
+async fn mount_telegram(server: &MockServer) {
+    let ok = |result: Value| {
+        ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "result": result }))
+    };
+    let message = json!({ "message_id": 1, "chat": { "id": CHAT } });
+    for (m, result) in [
+        (
+            "getMe",
+            json!({ "id": 1, "is_bot": true, "first_name": "t", "username": "t" }),
+        ),
+        ("deleteWebhook", json!(true)),
+        ("setMyCommands", json!(true)),
+        ("getUpdates", json!([])),
+        ("answerCallbackQuery", json!(true)),
+        ("sendMessage", message.clone()),
+        ("editMessageText", message.clone()),
+        ("sendPhoto", message.clone()),
+        ("sendVideo", message.clone()),
+        ("sendMediaGroup", json!([message])),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/bot{TOKEN}/{m}")))
+            .respond_with(ok(result))
+            .mount(server)
+            .await;
+    }
 }
 
-fn profile_json(username: &str, id: &str, followers: i64, posts: i64) -> Value {
+fn profile_json(username: &str, id: &str, followers: i64) -> Value {
+    json!({ "data": { "user": {
+        "id": id,
+        "username": username,
+        "full_name": "Test Full Name",
+        "is_private": false,
+        "edge_followed_by": { "count": followers },
+        "edge_follow": { "count": 10 },
+        "edge_owner_to_timeline_media": { "count": 7 }
+    }}})
+}
+
+fn image(url: &str) -> Value {
+    json!({ "candidates": [{ "width": 1080, "height": 1080, "url": url }] })
+}
+
+fn feed_item(code: &str, ts: i64, url: &str) -> Value {
     json!({
-        "data": { "user": {
-            "id": id,
-            "username": username,
-            "full_name": "Test Full Name",
-            "biography": "test bio",
-            "is_private": false,
-            "is_verified": false,
-            "edge_followed_by": { "count": followers },
-            "edge_follow": { "count": 10 },
-            "edge_owner_to_timeline_media": { "count": posts },
-            "profile_pic_url_hd": "https://mock/media/avatar.jpg"
-        }}
+        "pk": code, "id": format!("{code}_111"), "code": code, "media_type": 1,
+        "taken_at": ts, "caption": { "text": format!("caption of {code}") },
+        "like_count": 123, "comment_count": 4,
+        "image_versions2": image(url)
     })
 }
 
-fn feed_item(code: &str, ts: i64, media_type: i64, url: &str) -> Value {
-    json!({
-        "pk": code,
-        "id": format!("{code}_111"),
-        "code": code,
-        "media_type": media_type,
-        "taken_at": ts,
-        "product_type": "feed",
-        "caption": { "text": format!("caption of {code}") },
-        "like_count": 123,
-        "comment_count": 4,
-        "view_count": 5000,
-        "image_versions2": { "candidates": [
-            { "width": 1080, "height": 1080, "url": url }
-        ]},
-        "original_width": 1080,
-        "original_height": 1080
-    })
+fn feed(items: Vec<Value>) -> Value {
+    json!({ "items": items, "more_available": false })
 }
 
 fn story_item(pk: &str, ts: i64, url: &str) -> Value {
     json!({
-        "pk": pk,
-        "media_type": 1,
-        "taken_at": ts,
-        "expiring_at": ts + 86400,
-        "code": "storycode",
-        "image_versions2": { "candidates": [
-            { "width": 1080, "height": 1920, "url": url }
-        ]}
+        "pk": pk, "media_type": 1, "taken_at": ts, "expiring_at": ts + 86_400,
+        "code": "storycode", "image_versions2": image(url)
     })
 }
 
-/// Full poller pipeline: profile stats, new post delivered, new story delivered,
-/// dedup on the second run.
+// ---------- poller ----------
+
+/// Full pipeline: stats, a fresh post and a story delivered once; old posts ignored.
 #[tokio::test]
 async fn poller_delivers_new_posts_and_stories_once() {
-    let tg_server = MockServer::start().await;
-    let ig_server = MockServer::start().await;
-    mount_tg(&tg_server).await;
-
-    let db = Db::open(":memory:").unwrap();
-    db.migrate().unwrap();
-    let user = db.get_or_create_user(CHAT, 1).await.unwrap();
-    db.set_user_credentials(CHAT, "ds_user_id=1; sessionid=s; csrftoken=c", "UA/1")
-        .await
-        .unwrap();
-    let acc_id = db
-        .add_account(user.id, "test", 60, &AccountSettings::default())
-        .await
-        .unwrap();
-    let acc = db.get_account(acc_id).await.unwrap().unwrap();
-    let now = acc.created_at; // last_post_ts watermark
-
-    // IG mock: profile, feed with one fresh post, stories with one item.
-    let media_base = ig_server.uri();
-    Mock::given(method("GET"))
-        .and(path("/api/v1/users/web_profile_info/"))
-        .and(query_param("username", "test"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(profile_json("test", "111", 999, 7)))
-        .mount(&ig_server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/feed/user/111/"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [
-                feed_item("NEWCODE", now + 100, 1, &format!("{media_base}/media/new1.jpg")),
-                feed_item("OLDCODE", now - 100, 1, &format!("{media_base}/media/old.jpg"))
-            ],
-            "num_results": 2,
-            "more_available": false
-        })))
-        .mount(&ig_server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/feed/reels_media/"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "reels": { "111": { "items": [ story_item("STORY1", now + 200, &format!("{media_base}/media/story1.jpg")) ] } }
-        })))
-        .mount(&ig_server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/media/new1.jpg"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_bytes(vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]),
-        )
-        .mount(&ig_server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/media/story1.jpg"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_bytes(vec![0xFF, 0xD8, 0xFF, 0xE0, 4, 5, 6]),
-        )
-        .mount(&ig_server)
-        .await;
-
-    let cfg = cfg(&tg_server.uri(), &ig_server.uri());
-    let tg = Arc::new(Tg::new(TOKEN, &cfg.tg_base_url).unwrap());
-    let user_now = db.user_by_chat(CHAT).await.unwrap().unwrap();
-
-    // ---- first check ----
-    poller::check_account(&db, &tg, &cfg, acc.clone(), user_now.clone())
-        .await
-        .expect("check should succeed");
-
-    assert!(db.is_delivered(acc_id, "post", "NEWCODE").await.unwrap());
-    assert!(!db.is_delivered(acc_id, "post", "OLDCODE").await.unwrap());
-    assert!(db.is_delivered(acc_id, "story", "STORY1").await.unwrap());
-    let stats = db.stats_history(acc_id, 10).await.unwrap();
-    assert_eq!(stats.len(), 1);
-    assert_eq!(stats[0].followers, Some(999));
-
-    let photos = tg_server
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|r| r.url.path().ends_with("/sendPhoto"))
-        .count();
-    assert_eq!(photos, 2, "one post photo + one story photo");
-
-    // ---- second check: nothing new ----
-    poller::check_account(&db, &tg, &cfg, acc.clone(), user_now)
-        .await
-        .expect("second check should succeed");
-    let photos2 = tg_server
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|r| r.url.path().ends_with("/sendPhoto"))
-        .count();
-    assert_eq!(photos2, 2, "no duplicate delivery");
-}
-
-/// Bot menu + add-account flow + track confirmation via callbacks.
-#[tokio::test]
-async fn bot_add_flow_end_to_end() {
-    let tg_server = MockServer::start().await;
-    let ig_server = MockServer::start().await;
-    mount_tg(&tg_server).await;
-
-    let db = Db::open(":memory:").unwrap();
-    db.migrate().unwrap();
-    let cfg = cfg(&tg_server.uri(), &ig_server.uri());
-    let tg = Arc::new(Tg::new(TOKEN, &cfg.tg_base_url).unwrap());
-    let st = Arc::new(State::default());
-
-    Mock::given(method("GET"))
-        .and(path("/api/v1/users/web_profile_info/"))
-        .and(query_param("username", "bob"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(profile_json("bob", "222", 555, 3)))
-        .mount(&ig_server)
-        .await;
-
-    // 1. /start
-    let start = json!({
-        "update_id": 1,
-        "message": { "message_id": 10, "chat": { "id": CHAT }, "from": { "id": 7, "first_name": "U" }, "text": "/start" }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(start).unwrap())
-        .await
-        .unwrap();
-    let sent = tg_server.received_requests().await.unwrap();
-    let start_msg = sent
-        .iter()
-        .find(|r| r.url.path().ends_with("/sendMessage"))
-        .expect("sendMessage for /start");
-    let body: Value = serde_json::from_slice(&start_msg.body).unwrap();
-    assert!(body["text"].as_str().unwrap().contains("Welcome to Gra"));
-
-    // 2. /add -> flow asks for username
-    let add = json!({
-        "update_id": 2,
-        "message": { "message_id": 11, "chat": { "id": CHAT }, "from": { "id": 7 }, "text": "/add" }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(add).unwrap())
-        .await
-        .unwrap();
-
-    // 3. username -> confirm card with Track button
-    let name = json!({
-        "update_id": 3,
-        "message": { "message_id": 12, "chat": { "id": CHAT }, "from": { "id": 7 }, "text": "bob" }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(name).unwrap())
-        .await
-        .unwrap();
-    let sent = tg_server.received_requests().await.unwrap();
-    let confirm = sent
-        .iter()
-        .filter(|r| r.url.path().ends_with("/sendMessage"))
-        .rev()
-        .find(|_| true)
-        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
-        .unwrap();
-    eprintln!("CONFIRM BODY: {}", confirm);
-    assert!(confirm["text"].as_str().unwrap().contains("bob"));
-    assert!(!confirm["text"].as_str().unwrap().contains("@bob"));
-    let kb = confirm["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(kb, "acc_track:bob");
-
-    // 4. tap Track -> account created
-    let cb = json!({
-        "update_id": 4,
-        "callback_query": {
-            "id": "cq1",
-            "from": { "id": 7 },
-            "message": { "message_id": 12, "chat": { "id": CHAT } },
-            "data": kb
-        }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(cb).unwrap())
-        .await
-        .unwrap();
-    let accounts = db.list_accounts(1).await.unwrap();
-    assert_eq!(accounts.len(), 1);
-    assert_eq!(accounts[0].username, "bob");
-    assert_eq!(accounts[0].poll_interval_secs, 1800); // default interval
-    assert!(accounts[0].settings.send_posts);
-
-    // 5. tap manage -> account panel rendered
-    let cb2 = json!({
-        "update_id": 5,
-        "callback_query": {
-            "id": "cq2",
-            "from": { "id": 7 },
-            "message": { "message_id": 12, "chat": { "id": CHAT } },
-            "data": format!("acc:{}", accounts[0].id)
-        }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(cb2).unwrap())
-        .await
-        .unwrap();
-    let sent = tg_server.received_requests().await.unwrap();
-    let panel = sent
-        .iter()
-        .rev()
-        .find(|r| r.url.path().ends_with("/editMessageText"))
-        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
-        .unwrap();
-    assert!(panel["text"].as_str().unwrap().contains("📊"));
-    assert!(panel["text"].as_str().unwrap().contains("bob"));
-    assert!(!panel["text"].as_str().unwrap().contains("@bob"));
-
-    // 6. /whoami
-    let who = json!({
-        "update_id": 6,
-        "message": { "message_id": 13, "chat": { "id": CHAT }, "from": { "id": 7 }, "text": "/whoami" }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(who).unwrap())
-        .await
-        .unwrap();
-    let sent = tg_server.received_requests().await.unwrap();
-    let whoami = sent
-        .iter()
-        .filter(|r| r.url.path().ends_with("/sendMessage"))
-        .rev()
-        .find(|_| true)
-        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
-        .unwrap();
-    assert!(
-        whoami["text"]
-            .as_str()
-            .unwrap()
-            .contains("Your configuration")
-    );
-    assert!(whoami["text"].as_str().unwrap().contains("❌ not set"));
-}
-
-/// Cookies login flow: parse -> UA step -> saved + auth test against mock IG.
-#[tokio::test]
-async fn login_flow_stores_cookies() {
-    let tg_server = MockServer::start().await;
-    let ig_server = MockServer::start().await;
-    mount_tg(&tg_server).await;
-
-    let db = Db::open(":memory:").unwrap();
-    db.migrate().unwrap();
-    let cfg = cfg(&tg_server.uri(), &ig_server.uri());
-    let tg = Arc::new(Tg::new(TOKEN, &cfg.tg_base_url).unwrap());
-    let st = Arc::new(State::default());
-
-    db.get_or_create_user(CHAT, 7).await.unwrap();
-
-    // IG mock for the auth test (following list of ds_user_id=1)
-    Mock::given(method("GET"))
-        .and(path("/api/v1/friendships/1/following/"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "users": [{ "pk": "2", "username": "x", "full_name": "X" }],
-            "big_list": false
-        })))
-        .mount(&ig_server)
-        .await;
-
-    let login = json!({
-        "update_id": 1,
-        "message": { "message_id": 10, "chat": { "id": CHAT }, "from": { "id": 7 }, "text": "/login" }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(login).unwrap())
-        .await
-        .unwrap();
-
-    let cookies = json!({
-        "update_id": 2,
-        "message": { "message_id": 11, "chat": { "id": CHAT }, "from": { "id": 7 },
-            "text": "csrftoken=abc; sessionid=xyz%3A123; ds_user_id=1" }
-    });
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(cookies).unwrap(),
+    let h = Harness::new().await;
+    let user = h.user().await;
+    h.db.save_login(
+        user.id,
+        "ds_user_id=1; sessionid=s; csrftoken=c",
+        "UA/1",
+        None,
     )
     .await
     .unwrap();
+    let acc = h.db.add_account(&user, "test").await.unwrap();
+    let now = acc.created_at;
 
-    let ua = json!({
-        "update_id": 3,
-        "message": { "message_id": 12, "chat": { "id": CHAT }, "from": { "id": 7 },
-            "text": "Mozilla/5.0 (Chrome) 999" }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(ua).unwrap())
+    h.ig_profile("test", "111", 999).await;
+    h.ig_get(
+        "/api/v1/feed/user/111/",
+        feed(vec![
+            feed_item("NEWCODE", now + 100, &h.media_url("/media/new.jpg")),
+            feed_item("OLDCODE", now - 100, &h.media_url("/media/old.jpg")),
+        ]),
+    )
+    .await;
+    h.ig_get(
+        "/api/v1/feed/reels_media/",
+        json!({ "reels": { "111": { "items": [
+            story_item("STORY1", now + 200, &h.media_url("/media/story.jpg"))
+        ]}}}),
+    )
+    .await;
+    h.ig_media("/media/new.jpg").await;
+    h.ig_media("/media/story.jpg").await;
+
+    h.check(acc.id).await.expect("first check");
+    assert_eq!(h.count("sendPhoto").await, 2, "one post + one story");
+    let stats = h.db.stats_history(acc.id, 10).await.unwrap();
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].followers, 999);
+    let acc = h.db.account(user.id, acc.id).await.unwrap().unwrap();
+    assert_eq!(acc.followers, Some(999));
+    assert_eq!(acc.last_post_ts, now + 100);
+    assert!(acc.error.is_none());
+
+    h.check(acc.id).await.expect("second check");
+    assert_eq!(h.count("sendPhoto").await, 2, "no duplicate delivery");
+    assert_eq!(
+        h.db.stats_history(acc.id, 10).await.unwrap().len(),
+        1,
+        "unchanged stats"
+    );
+}
+
+/// Carousels go out as albums (respecting media_group_size); a lone leftover
+/// item is sent as a single photo because albums need at least two items.
+#[tokio::test]
+async fn poller_splits_carousels_into_albums() {
+    let h = Harness::with_config(|c| c.media_group_size = 2).await;
+    let user = h.user().await;
+    let acc = h.db.add_account(&user, "test").await.unwrap();
+    h.ig_profile("test", "111", 1).await;
+    let carousel: Vec<Value> = (0..3)
+        .map(|i| {
+            json!({ "media_type": 1, "image_versions2": image(&h.media_url(&format!("/media/c{i}.jpg"))) })
+        })
+        .collect();
+    for i in 0..3 {
+        h.ig_media(&format!("/media/c{i}.jpg")).await;
+    }
+    h.ig_get(
+        "/api/v1/feed/user/111/",
+        feed(vec![json!({
+            "pk": "C", "code": "CAROUSEL", "media_type": 8,
+            "taken_at": acc.created_at + 10, "carousel_media": carousel
+        })]),
+    )
+    .await;
+
+    h.check(acc.id).await.unwrap();
+    assert_eq!(h.count("sendMediaGroup").await, 1);
+    assert_eq!(h.count("sendPhoto").await, 1);
+}
+
+/// `send_videos = false` delivers the caption with a note instead of the video;
+/// `track_stats = false` records no stats.
+#[tokio::test]
+async fn poller_respects_video_and_stats_settings() {
+    let h = Harness::new().await;
+    let user = h.user().await;
+    let acc = h.db.add_account(&user, "test").await.unwrap();
+    h.db.toggle_account_setting(user.id, acc.id, Toggle::Videos)
         .await
         .unwrap();
-
-    let u = db.user_by_chat(CHAT).await.unwrap().unwrap();
-    assert!(u.ig_cookies.contains("sessionid=xyz%3A123"));
-    assert_eq!(u.ig_ua, "Mozilla/5.0 (Chrome) 999");
-    assert_eq!(st.take_flow(CHAT), None);
-
-    let sent = tg_server.received_requests().await.unwrap();
-    let final_msg = sent
-        .iter()
-        .filter(|r| r.url.path().ends_with("/sendMessage"))
-        .rev()
-        .find(|_| true)
-        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
+    h.db.toggle_account_setting(user.id, acc.id, Toggle::Stats)
+        .await
         .unwrap();
+    h.ig_profile("test", "111", 1).await;
+    h.ig_get(
+        "/api/v1/feed/user/111/",
+        feed(vec![json!({
+            "pk": "V", "code": "VIDEO", "media_type": 2, "taken_at": acc.created_at + 10,
+            "image_versions2": image(&h.media_url("/media/thumb.jpg")),
+            "video_versions": [{ "url": h.media_url("/media/v.mp4"), "width": 720, "height": 1280 }]
+        })]),
+    )
+    .await;
+
+    h.check(acc.id).await.unwrap();
+    assert_eq!(h.count("sendVideo").await, 0);
+    let text = h.last_text("sendMessage").await;
+    assert!(text.contains("instagram.com/p/VIDEO/"), "{text}");
+    assert!(text.contains("videos are turned off"), "{text}");
+    assert!(h.db.stats_history(acc.id, 10).await.unwrap().is_empty());
+}
+
+/// A failing account is reported once, stamped, and retried on its interval.
+#[tokio::test]
+async fn poller_reports_failures_once() {
+    let h = Harness::new().await;
+    let user = h.user().await;
+    let acc = h.db.add_account(&user, "gone").await.unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/web_profile_info/"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+        .mount(&h.ig_server)
+        .await;
+
+    for _ in 0..2 {
+        let due = DueAccount {
+            account: h.db.account(user.id, acc.id).await.unwrap().unwrap(),
+            chat_id: CHAT,
+        };
+        poller::process(&h.db, &h.tg, &h.cfg, &due).await;
+    }
+    let acc = h.db.account(user.id, acc.id).await.unwrap().unwrap();
+    assert!(acc.error.is_some());
+    assert!(acc.last_checked_at > 0, "failed checks are stamped");
+    assert!(h.db.due_accounts(unix_now()).await.unwrap().is_empty());
+    assert_eq!(h.count("sendMessage").await, 1, "notified only once");
+}
+
+// ---------- bot ----------
+
+/// Menu, /add flow, confirmation, account panel and /whoami.
+#[tokio::test]
+async fn bot_add_flow_end_to_end() {
+    let h = Harness::new().await;
+    h.ig_profile("bob", "222", 555).await;
+
+    h.text("/start").await;
+    assert!(h.last_text("sendMessage").await.contains("Welcome to Gra"));
+
+    h.text("/add").await;
+    h.text("bob").await;
+    let sent = h.sent("sendMessage").await;
+    let confirm = sent.last().unwrap();
+    let text = confirm["text"].as_str().unwrap();
+    assert!(text.contains("bob") && !text.contains("@bob"), "{text}");
+    let track = confirm["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(track, "track:bob");
+
+    h.press(&track).await;
+    let user = h.user().await;
+    let accounts = h.db.list_accounts(user.id).await.unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].username, "bob");
+    assert_eq!(accounts[0].interval_secs, 1800);
+    assert!(accounts[0].settings.send_posts);
+
+    h.press(format!("acc:{}", accounts[0].id)).await;
+    let panel = h.last_text("editMessageText").await;
+    assert!(panel.contains("📊") && panel.contains("bob") && !panel.contains("@bob"));
+
+    h.text("/whoami").await;
+    let who = h.last_text("sendMessage").await;
     assert!(
-        final_msg["text"]
-            .as_str()
+        who.contains("Your configuration") && who.contains("❌ not set"),
+        "{who}"
+    );
+}
+
+/// `/add <link>` works directly and a profile URL is accepted as input.
+#[tokio::test]
+async fn add_accepts_profile_links() {
+    let h = Harness::new().await;
+    h.ig_profile("bob", "222", 5).await;
+
+    h.text("/add https://www.instagram.com/Bob/").await;
+    assert!(h.last_text("sendMessage").await.contains("Track it?"));
+
+    h.text("/add").await;
+    h.text("not a valid name!").await;
+    assert!(
+        h.last_text("sendMessage")
+            .await
+            .contains("invalid username")
+    );
+    // The flow stays open after an error, so a retry works.
+    h.text("https://www.instagram.com/bob").await;
+    assert!(h.last_text("sendMessage").await.contains("Track it?"));
+}
+
+/// Callbacks are answered exactly once; foreign accounts are refused.
+#[tokio::test]
+async fn callbacks_enforce_ownership() {
+    let h = Harness::new().await;
+    let other =
+        h.db.get_or_create_user(99, 99, 1800, all_on())
+            .await
+            .unwrap();
+    let theirs = h.db.add_account(&other, "secret").await.unwrap();
+
+    h.press(format!("rm_yes:{}", theirs.id)).await;
+    assert!(h.db.account(other.id, theirs.id).await.unwrap().is_some());
+    let answers = h.sent("answerCallbackQuery").await;
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0]["text"].as_str().unwrap().contains("not found"));
+
+    h.press("garbage:data").await;
+    assert_eq!(h.count("answerCallbackQuery").await, 2);
+}
+
+/// Users outside the allowlist get nothing but a refusal.
+#[tokio::test]
+async fn allowlist_blocks_strangers() {
+    let h = Harness::with_config(|c| c.allowed_user_ids = vec![1]).await;
+    h.text("/start").await;
+    assert!(h.last_text("sendMessage").await.contains("not allowed"));
+    h.press("menu").await;
+    assert_eq!(h.count("editMessageText").await, 0);
+    assert!(h.db.list_cookie_sets(1).await.unwrap().is_empty());
+}
+
+/// Settings toggles and interval changes are reflected immediately.
+#[tokio::test]
+async fn settings_update_panel_immediately() {
+    let h = Harness::new().await;
+    let user = h.user().await;
+    let acc = h.db.add_account(&user, "bob").await.unwrap();
+
+    h.press(format!("tog:{}:stories", acc.id)).await;
+    let acc2 = h.db.account(user.id, acc.id).await.unwrap().unwrap();
+    assert!(!acc2.settings.send_stories);
+    assert!(
+        h.last_text("editMessageText")
+            .await
+            .contains("📖 stories ❌")
+    );
+
+    h.press(format!("int:{}:900", acc.id)).await;
+    let kb = h.last_keyboard("editMessageText").await;
+    assert!(kb.contains("15m ✅") && !kb.contains("30m ✅"), "{kb}");
+
+    // Arbitrary intervals (forged callback data) are refused.
+    h.press(format!("int:{}:1", acc.id)).await;
+    let acc3 = h.db.account(user.id, acc.id).await.unwrap().unwrap();
+    assert_eq!(acc3.interval_secs, 900);
+}
+
+/// Defaults for new accounts are applied when tracking.
+#[tokio::test]
+async fn defaults_apply_to_new_accounts() {
+    let h = Harness::with_config(|c| c.default_send_videos = false).await;
+    h.press("def_int:3600").await;
+    h.press("def_tog:stories").await;
+    h.press("track:alice").await;
+    let user = h.user().await;
+    let acc = &h.db.list_accounts(user.id).await.unwrap()[0];
+    assert_eq!(acc.interval_secs, 3600);
+    assert!(!acc.settings.send_stories);
+    assert!(
+        !acc.settings.send_videos,
+        "config default applies to new users"
+    );
+    assert!(acc.settings.send_posts);
+}
+
+/// Accounts can link a specific cookie set, Auto, or None.
+#[tokio::test]
+async fn account_cookie_choice() {
+    let h = Harness::new().await;
+    let user = h.user().await;
+    let acc = h.db.add_account(&user, "bob").await.unwrap();
+    let set =
+        h.db.save_login(user.id, "sessionid=1", "UA/1", Some("myacc"))
+            .await
+            .unwrap();
+    let other =
+        h.db.get_or_create_user(99, 99, 1800, all_on())
+            .await
+            .unwrap();
+    let foreign =
+        h.db.save_login(other.id, "sessionid=X", "", None)
+            .await
+            .unwrap();
+
+    h.press(format!("acc_ck_set:{}:{}", acc.id, set.id)).await;
+    let a = h.db.account(user.id, acc.id).await.unwrap().unwrap();
+    assert_eq!(a.cookies, CookieChoice::Set(set.id));
+    assert!(
+        h.last_keyboard("editMessageText")
+            .await
+            .contains("Cookies: myacc")
+    );
+
+    h.press(format!("acc_ck_set:{}:none", acc.id)).await;
+    let a = h.db.account(user.id, acc.id).await.unwrap().unwrap();
+    assert_eq!(a.cookies, CookieChoice::Anonymous);
+    assert!(
+        h.db.account_credentials(acc.id)
+            .await
             .unwrap()
+            .is_anonymous()
+    );
+
+    h.press(format!("acc_ck:{}", acc.id)).await;
+    assert!(h.last_keyboard("editMessageText").await.contains("None ✅"));
+
+    h.press(format!("acc_ck_set:{}:{}", acc.id, foreign.id))
+        .await;
+    let a = h.db.account(user.id, acc.id).await.unwrap().unwrap();
+    assert_eq!(a.cookies, CookieChoice::Anonymous, "foreign set refused");
+}
+
+// ---------- login ----------
+
+/// /login → cookies → UA → saved as default and tested with the NEW cookies.
+#[tokio::test]
+async fn login_flow_saves_and_tests_new_cookies() {
+    let h = Harness::new().await;
+    h.ig_following("1", json!([{ "username": "x" }])).await;
+
+    h.text("/login").await;
+    h.text("csrftoken=abc; sessionid=xyz%3A123; ds_user_id=1")
+        .await;
+    assert!(h.last_text("sendMessage").await.contains("User-Agent"));
+    h.text("Mozilla/5.0 (Chrome) 999").await;
+
+    let user = h.user().await;
+    let creds = h.db.own_credentials(user.id).await.unwrap().unwrap();
+    assert!(creds.cookies.contains("sessionid=xyz%3A123"));
+    assert_eq!(creds.ua, "Mozilla/5.0 (Chrome) 999");
+    assert_eq!(h.bot.state().take_flow(CHAT), None);
+    assert!(
+        h.last_text("sendMessage")
+            .await
             .contains("Authenticated as Instagram id")
     );
 }
 
-/// Followers/following counts are recorded even without cookies (public data).
+/// A cookies.txt document is accepted during /login; the UA step can be skipped.
 #[tokio::test]
-async fn stats_recorded_without_cookies() {
-    let tg_server = MockServer::start().await;
-    let ig_server = MockServer::start().await;
-    mount_tg(&tg_server).await;
-
-    let db = Db::open(":memory:").unwrap();
-    db.migrate().unwrap();
-    let user = db.get_or_create_user(CHAT, 1).await.unwrap();
-    let acc_id = db
-        .add_account(user.id, "test", 60, &AccountSettings::default())
-        .await
-        .unwrap();
-
-    Mock::given(method("GET"))
-        .and(path("/api/v1/users/web_profile_info/"))
-        .and(query_param("username", "test"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(profile_json("test", "111", 42, 5)))
-        .mount(&ig_server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/feed/user/111/"))
+async fn login_accepts_cookies_txt_file() {
+    let h = Harness::new().await;
+    h.ig_following("1", json!([])).await;
+    Mock::given(method("POST"))
+        .and(path(format!("/bot{TOKEN}/getFile")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [], "more_available": false
+            "ok": true, "result": { "file_id": "f1", "file_path": "cookies.txt" }
         })))
-        .mount(&ig_server)
+        .mount(&h.tg_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/file/bot{TOKEN}/cookies.txt")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(
+                b"# Netscape HTTP Cookie File\n\
+.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tXYZ\n\
+.instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tCSRF\n\
+.instagram.com\tTRUE\t/\tFALSE\t0\tds_user_id\t1\n"
+                    .to_vec(),
+            ),
+        )
+        .mount(&h.tg_server)
         .await;
 
-    let cfg = cfg(&tg_server.uri(), &ig_server.uri());
-    let tg = Arc::new(Tg::new(TOKEN, &cfg.tg_base_url).unwrap());
-    let acc = db.get_account(acc_id).await.unwrap().unwrap();
-    poller::check_account(&db, &tg, &cfg, acc, user)
-        .await
-        .unwrap();
+    h.text("/login").await;
+    h.update(json!({ "message": {
+        "message_id": 11, "chat": { "id": CHAT }, "from": { "id": FROM },
+        "document": { "file_id": "f1", "file_size": 200 }
+    }}))
+    .await;
+    assert!(h.last_text("sendMessage").await.contains("User-Agent"));
+    h.press("skip_ua").await;
 
-    let acc = db.get_account(acc_id).await.unwrap().unwrap();
-    assert_eq!(acc.followers, Some(42));
-    assert_eq!(acc.posts, Some(5));
-    let stats = db.stats_history(acc_id, 5).await.unwrap();
-    assert_eq!(stats[0].followers, Some(42));
+    let user = h.user().await;
+    let creds = h.db.own_credentials(user.id).await.unwrap().unwrap();
+    assert_eq!(creds.cookies, "sessionid=XYZ; csrftoken=CSRF; ds_user_id=1");
+    assert!(creds.ua.is_empty(), "skipped UA uses the default");
 }
 
-/// Direct unit checks of the IG session against the mocked API.
+/// Re-sending identical cookies updates in place; different ones ask for a name.
 #[tokio::test]
-async fn ig_session_mock_roundtrip() {
-    let ig_server = MockServer::start().await;
-    let c = Config {
-        ig_base_url: ig_server.uri(),
-        ig_delay_ms: 0,
-        ..Config::default()
+async fn login_names_and_deduplicates_cookie_sets() {
+    let h = Harness::new().await;
+    h.ig_following("1", json!([])).await;
+    h.ig_following("2", json!([])).await;
+    h.login("sessionid=S1; csrftoken=C1; ds_user_id=1").await;
+    h.login("sessionid=S1; csrftoken=C1; ds_user_id=1").await;
+    let user = h.user().await;
+    let sets = h.db.list_cookie_sets(user.id).await.unwrap();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].name, "default");
+
+    h.login("sessionid=S2; csrftoken=C2; ds_user_id=2").await;
+    assert!(
+        h.last_text("sendMessage")
+            .await
+            .contains("Name this cookie set")
+    );
+    h.text("work").await;
+    let sets = h.db.list_cookie_sets(user.id).await.unwrap();
+    assert_eq!(sets.len(), 2);
+    assert!(
+        sets.iter()
+            .any(|s| s.name == "work" && s.cookies.contains("S2"))
+    );
+    let work_id = sets.iter().find(|s| s.name == "work").unwrap().id;
+    assert_eq!(h.user().await.default_cookie_set_id, Some(work_id));
+
+    // Same cookies again: updated in place, name and default kept.
+    h.login("sessionid=S2; csrftoken=C2; ds_user_id=2").await;
+    let sets = h.db.list_cookie_sets(user.id).await.unwrap();
+    assert_eq!(
+        sets.len(),
+        2,
+        "{:?}",
+        sets.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    assert!(sets.iter().any(|s| s.name == "work"));
+    assert!(
+        h.last_text("sendMessage")
+            .await
+            .contains("saved as <b>work</b>")
+    );
+
+    // Re-login with the first cookies makes that set the default again.
+    h.login("sessionid=S1; csrftoken=C1; ds_user_id=1").await;
+    let default_id = sets.iter().find(|s| s.name == "default").unwrap().id;
+    assert_eq!(h.user().await.default_cookie_set_id, Some(default_id));
+}
+
+/// The following list is loaded with the user's own cookies; entries can be added.
+#[tokio::test]
+async fn following_list_adds_accounts() {
+    let h = Harness::new().await;
+    h.press("add_fol").await;
+    assert!(
+        h.last_text("editMessageText")
+            .await
+            .contains("Cookies required")
+    );
+
+    let user = h.user().await;
+    h.db.save_login(user.id, "sessionid=S; ds_user_id=5", "", None)
+        .await
+        .unwrap();
+    h.ig_following(
+        "5",
+        json!([{ "username": "Alice", "full_name": "A", "is_private": true }, { "username": "bob" }]),
+    )
+    .await;
+    h.press("add_fol").await;
+    let kb = h.last_keyboard("editMessageText").await;
+    assert!(kb.contains("fol_add:alice") && kb.contains("🔒"), "{kb}");
+
+    h.press("fol_add:alice").await;
+    assert!(h.db.is_tracked(user.id, "alice").await.unwrap());
+    let toast = h.sent("answerCallbackQuery").await.pop().unwrap();
+    assert!(toast["text"].as_str().unwrap().contains("alice added"));
+}
+
+// ---------- misc ----------
+
+#[tokio::test]
+async fn ig_session_against_mock() {
+    let h = Harness::new().await;
+    h.ig_profile("t", "111", 1).await;
+    h.ig_get(
+        "/api/v1/feed/user/111/",
+        feed(vec![feed_item("A", unix_now(), "https://mock/media/a.jpg")]),
+    )
+    .await;
+
+    let creds = Credentials {
+        cookies: "csrftoken=x".into(),
+        ua: "UA".into(),
     };
-
-    Mock::given(method("GET"))
-        .and(path("/api/v1/users/web_profile_info/"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(profile_json("t", "111", 1, 1)))
-        .mount(&ig_server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/feed/user/111/"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [ feed_item("A", fmt::unix_now(), 1, "https://mock/media/a.jpg") ],
-            "more_available": false
-        })))
-        .mount(&ig_server)
-        .await;
-
-    let s = IgSession::new("UA".into(), "csrftoken=x".into(), &c);
-    let info = s.account_info("t").await.unwrap();
-    assert_eq!(info.id, "111");
-    assert_eq!(info.followers, 1);
+    let s = IgSession::new(&h.cfg, &creds).unwrap();
+    let p = s.profile("t").await.unwrap();
+    assert_eq!((p.id.as_str(), p.followers), ("111", 1));
     let posts = s.recent_posts("111", "t", 24).await.unwrap();
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0].shortcode, "A");
     assert!(posts[0].image.is_some());
 }
 
-/// Regression: tracking accepts an Instagram profile URL, not only a bare name.
-#[tokio::test]
-async fn add_account_accepts_profile_url() {
-    let tg_server = MockServer::start().await;
-    let ig_server = MockServer::start().await;
-    mount_tg(&tg_server).await;
-
-    let db = Db::open(":memory:").unwrap();
-    db.migrate().unwrap();
-    let cfg = cfg(&tg_server.uri(), &ig_server.uri());
-    let tg = Arc::new(Tg::new(TOKEN, &cfg.tg_base_url).unwrap());
-    let st = Arc::new(State::default());
-
-    Mock::given(method("GET"))
-        .and(path("/api/v1/users/web_profile_info/"))
-        .and(query_param("username", "bob"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(profile_json("bob", "222", 5, 3)))
-        .mount(&ig_server)
-        .await;
-
-    db.get_or_create_user(CHAT, 7).await.unwrap();
-
-    let add = json!({
-        "update_id": 1,
-        "message": { "message_id": 10, "chat": { "id": CHAT }, "from": { "id": 7 }, "text": "/add" }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(add).unwrap())
-        .await
-        .unwrap();
-
-    // user pastes a full profile link
-    let url = json!({
-        "update_id": 2,
-        "message": { "message_id": 11, "chat": { "id": CHAT }, "from": { "id": 7 },
-            "text": "https://www.instagram.com/Bob/" }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(url).unwrap())
-        .await
-        .unwrap();
-
-    let sent = tg_server.received_requests().await.unwrap();
-    let confirm = sent
-        .iter()
-        .filter(|r| r.url.path().ends_with("/sendMessage"))
-        .rev()
-        .find(|_| true)
-        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
-        .unwrap();
-    assert!(
-        confirm["text"].as_str().unwrap().contains("bob"),
-        "confirm card should mention bob: {confirm}"
-    );
-}
-
-/// Regression: cookies.txt uploaded as a FILE (document message) is accepted.
-#[tokio::test]
-async fn login_accepts_cookies_txt_file() {
-    let tg_server = MockServer::start().await;
-    let ig_server = MockServer::start().await;
-    mount_tg(&tg_server).await;
-
-    let db = Db::open(":memory:").unwrap();
-    db.migrate().unwrap();
-    let cfg = cfg(&tg_server.uri(), &ig_server.uri());
-    let tg = Arc::new(Tg::new(TOKEN, &cfg.tg_base_url).unwrap());
-    let st = Arc::new(State::default());
-    db.get_or_create_user(CHAT, 7).await.unwrap();
-
-    // auth test endpoint
-    Mock::given(method("GET"))
-        .and(path("/api/v1/friendships/1/following/"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "users": [], "big_list": false
-        })))
-        .mount(&ig_server)
-        .await;
-    // getFile + file download
-    Mock::given(method("POST"))
-        .and(path(format!("/bot{TOKEN}/getFile")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "ok": true, "result": { "file_id": "f1", "file_path": "cookies.txt" }
-        })))
-        .mount(&tg_server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/file/bot{TOKEN}/cookies.txt")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(
-            b"# Netscape HTTP Cookie File\n.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tXYZ\n.instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tCSRF\n.instagram.com\tTRUE\t/\tFALSE\t0\tds_user_id\t1\n".to_vec(),
-        ))
-        .mount(&tg_server)
-        .await;
-
-    let login = json!({
-        "update_id": 1,
-        "message": { "message_id": 10, "chat": { "id": CHAT }, "from": { "id": 7 }, "text": "/login" }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(login).unwrap())
-        .await
-        .unwrap();
-
-    let file_msg = json!({
-        "update_id": 2,
-        "message": { "message_id": 11, "chat": { "id": CHAT }, "from": { "id": 7 },
-            "document": { "file_id": "f1", "file_name": "cookies.txt", "mime_type": "text/plain" } }
-    });
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(file_msg).unwrap(),
-    )
-    .await
-    .unwrap();
-
-    // the UA prompt must have been sent (proves cookies were parsed)
-    let sent = tg_server.received_requests().await.unwrap();
-    let prompt = sent
-        .iter()
-        .filter(|r| r.url.path().ends_with("/sendMessage"))
-        .rev()
-        .find(|_| true)
-        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
-        .unwrap();
-    assert!(
-        prompt["text"].as_str().unwrap().contains("User-Agent"),
-        "expected UA prompt: {prompt}"
-    );
-
-    // skip UA (plain text "skip" as the flow expects)
-    let skip = json!({
-        "update_id": 3,
-        "message": { "message_id": 12, "chat": { "id": CHAT }, "from": { "id": 7 }, "text": "skip" }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(skip).unwrap())
-        .await
-        .unwrap();
-
-    let u = db.user_by_chat(CHAT).await.unwrap().unwrap();
-    assert!(u.ig_cookies.contains("sessionid=XYZ"));
-    assert!(u.ig_cookies.contains("ds_user_id=1"));
-}
-
-/// Regression: settings buttons reflect the NEW state immediately (no stale UI).
-#[tokio::test]
-async fn settings_toggle_updates_panel_immediately() {
-    let tg_server = MockServer::start().await;
-    let ig_server = MockServer::start().await;
-    mount_tg(&tg_server).await;
-
-    let db = Db::open(":memory:").unwrap();
-    db.migrate().unwrap();
-    let cfg = cfg(&tg_server.uri(), &ig_server.uri());
-    let tg = Arc::new(Tg::new(TOKEN, &cfg.tg_base_url).unwrap());
-    let st = Arc::new(State::default());
-    let user = db.get_or_create_user(CHAT, 7).await.unwrap();
-    let acc_id = db
-        .add_account(user.id, "bob", 1800, &AccountSettings::default())
-        .await
-        .unwrap();
-    let acc = db.get_account(acc_id).await.unwrap().unwrap();
-    assert!(acc.settings.send_stories);
-
-    // toggle stories OFF
-    let cb = json!({
-        "update_id": 1,
-        "callback_query": {
-            "id": "cq1", "from": { "id": 7 },
-            "message": { "message_id": 5, "chat": { "id": CHAT } },
-            "data": format!("acc_toggle:{acc_id}:stories")
-        }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(cb).unwrap())
-        .await
-        .unwrap();
-    let acc = db.get_account(acc_id).await.unwrap().unwrap();
-    assert!(!acc.settings.send_stories, "stories should now be OFF");
-
-    let sent = tg_server.received_requests().await.unwrap();
-    let panel = sent
-        .iter()
-        .filter(|r| r.url.path().ends_with("/editMessageText"))
-        .rev()
-        .find(|_| true)
-        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
-        .unwrap();
-    let text = panel["text"].as_str().unwrap();
-    assert!(
-        text.contains("📖 stories ❌"),
-        "panel must show the new state: {text}"
-    );
-
-    // interval change: highlight moves to the new value immediately
-    let cb2 = json!({
-        "update_id": 2,
-        "callback_query": {
-            "id": "cq2", "from": { "id": 7 },
-            "message": { "message_id": 5, "chat": { "id": CHAT } },
-            "data": format!("acc_interval:{acc_id}:900")
-        }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(cb2).unwrap())
-        .await
-        .unwrap();
-    let sent = tg_server.received_requests().await.unwrap();
-    let panel = sent
-        .iter()
-        .filter(|r| r.url.path().ends_with("/editMessageText"))
-        .rev()
-        .find(|_| true)
-        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
-        .unwrap();
-    let kb = serde_json::to_string(&panel["reply_markup"]).unwrap();
-    assert!(kb.contains("15m ✅"), "15m must be highlighted: {kb}");
-    assert!(
-        !kb.contains("30m ✅"),
-        "30m must not be highlighted anymore: {kb}"
-    );
-}
-
-/// Regression: story caption link has the /stories/{username}/{pk}/ form.
 #[test]
 fn story_link_is_full_url() {
     let story = instagram::models::StoryItem {
         id: Some("3960765580606365509".into()),
         code: Some("code".into()),
-        url: Some("https://www.instagram.com/stories/heyhelen_asmr/3960765580606365509/".into()),
+        url: Some("https://www.instagram.com/stories/natgeo/3960765580606365509/".into()),
         media_type: "photo".into(),
-        timestamp: Some(fmt::unix_now()),
+        timestamp: Some(unix_now()),
         datetime: None,
-        expiring_at: Some(fmt::unix_now() + 86400),
+        expiring_at: Some(unix_now() + 86_400),
         caption: None,
         has_audio: None,
         music_metadata: None,
@@ -781,388 +772,9 @@ fn story_link_is_full_url() {
         image: None,
         video: None,
     };
-    let cap = fmt::story_caption("heyhelen_asmr", &story);
+    let cap = render::story_caption("natgeo", &story);
     assert!(
-        cap.contains("https://www.instagram.com/stories/heyhelen_asmr/3960765580606365509/"),
-        "bad story link: {cap}"
+        cap.contains("https://www.instagram.com/stories/natgeo/3960765580606365509/"),
+        "{cap}"
     );
-}
-
-/// Cookie-set resolution: account link -> user default -> global fallback.
-#[tokio::test]
-async fn cookie_set_resolution_chain() {
-    let db = Db::open(":memory:").unwrap();
-    db.migrate().unwrap();
-
-    // global set (server owner)
-    db.seed_global_cookie_sets(&[gra::config::GlobalCookieSet {
-        name: "owner".into(),
-        cookies: "sessionid=GLOBAL; ds_user_id=1".into(),
-        ua: String::new(),
-    }])
-    .await
-    .unwrap();
-    // global accounts seeding
-    db.seed_global_accounts(&[gra::config::GlobalAccount {
-        username: "globuser".into(),
-        interval_secs: 600,
-    }])
-    .await
-    .unwrap();
-    let globals = db.list_global_accounts().await.unwrap();
-    assert_eq!(globals.len(), 1);
-    assert_eq!(globals[0].username, "globuser");
-    assert_eq!(globals[0].poll_interval_secs, 600);
-    // seeding is idempotent
-    db.seed_global_accounts(&[gra::config::GlobalAccount {
-        username: "globuser".into(),
-        interval_secs: 600,
-    }])
-    .await
-    .unwrap();
-    assert_eq!(db.list_global_accounts().await.unwrap().len(), 1);
-
-    let user = db.get_or_create_user(CHAT, 7).await.unwrap();
-    let acc = db
-        .get_account(
-            db.add_account(user.id, "x", 300, &AccountSettings::default())
-                .await
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-
-    // no user cookies -> global fallback
-    let (cookies, _) = db.resolve_credentials(&user, &acc).await.unwrap();
-    assert!(cookies.contains("sessionid=GLOBAL"), "global fallback");
-
-    // user adds their own set -> becomes the default
-    db.set_user_credentials(CHAT, "sessionid=MINE; ds_user_id=2", "UA/2")
-        .await
-        .unwrap();
-    let user = db.user_by_chat(CHAT).await.unwrap().unwrap();
-    let (cookies, _) = db.resolve_credentials(&user, &acc).await.unwrap();
-    assert!(cookies.contains("sessionid=MINE"), "user default wins");
-
-    // link a specific set to the account
-    let set_id = db
-        .add_cookie_set(user.id, "private", "sessionid=PRIV; ds_user_id=3", "UA/3")
-        .await
-        .unwrap();
-    db.set_account_cookie_set(acc.id, Some(set_id))
-        .await
-        .unwrap();
-    let acc2 = db.get_account(acc.id).await.unwrap().unwrap();
-    let (cookies, ua) = db.resolve_credentials(&user, &acc2).await.unwrap();
-    assert!(cookies.contains("sessionid=PRIV"));
-    assert_eq!(ua, "UA/3");
-
-    // delete the set -> falls back to user default, link cleared
-    db.delete_cookie_set(set_id, user.id).await.unwrap();
-    let acc3 = db.get_account(acc.id).await.unwrap().unwrap();
-    assert!(acc3.cookie_set_id.is_none());
-    let (cookies, _) = db.resolve_credentials(&user, &acc3).await.unwrap();
-    assert!(cookies.contains("sessionid=MINE"));
-}
-
-/// Account settings can link a specific cookie set (auto/none/named).
-#[tokio::test]
-async fn account_cookie_link_callback() {
-    let tg_server = MockServer::start().await;
-    let ig_server = MockServer::start().await;
-    mount_tg(&tg_server).await;
-
-    let db = Db::open(":memory:").unwrap();
-    db.migrate().unwrap();
-    let cfg = cfg(&tg_server.uri(), &ig_server.uri());
-    let tg = Arc::new(Tg::new(TOKEN, &cfg.tg_base_url).unwrap());
-    let st = Arc::new(State::default());
-    let user = db.get_or_create_user(CHAT, 7).await.unwrap();
-    let acc_id = db
-        .add_account(user.id, "bob", 1800, &AccountSettings::default())
-        .await
-        .unwrap();
-    let set_id = db
-        .add_cookie_set(user.id, "myacc", "sessionid=1", "UA/1")
-        .await
-        .unwrap();
-
-    let cb = json!({
-        "update_id": 1,
-        "callback_query": {
-            "id": "cq1", "from": { "id": 7 },
-            "message": { "message_id": 5, "chat": { "id": CHAT } },
-            "data": format!("acc_cookie_set:{acc_id}:{set_id}")
-        }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(cb).unwrap())
-        .await
-        .unwrap();
-    let acc = db.get_account(acc_id).await.unwrap().unwrap();
-    assert_eq!(acc.cookie_set_id, Some(set_id));
-    assert!(!acc.settings.no_cookies);
-
-    // explicit "none"
-    let cb2 = json!({
-        "update_id": 2,
-        "callback_query": {
-            "id": "cq2", "from": { "id": 7 },
-            "message": { "message_id": 5, "chat": { "id": CHAT } },
-            "data": format!("acc_cookie_set:{acc_id}:-1")
-        }
-    });
-    bot::handle_update(&db, &tg, &cfg, &st, serde_json::from_value(cb2).unwrap())
-        .await
-        .unwrap();
-    let acc = db.get_account(acc_id).await.unwrap().unwrap();
-    assert!(acc.settings.no_cookies);
-    let (cookies, _) = db.resolve_credentials(&user, &acc).await.unwrap();
-    assert!(cookies.is_empty(), "no_cookies must force anonymous");
-}
-
-/// Regression: logging in twice with the same cookies must not duplicate sets.
-#[tokio::test]
-async fn login_twice_does_not_duplicate_cookie_sets() {
-    let tg_server = MockServer::start().await;
-    let ig_server = MockServer::start().await;
-    mount_tg(&tg_server).await;
-
-    let db = Db::open(":memory:").unwrap();
-    db.migrate().unwrap();
-    let cfg = cfg(&tg_server.uri(), &ig_server.uri());
-    let tg = Arc::new(Tg::new(TOKEN, &cfg.tg_base_url).unwrap());
-    let st = Arc::new(State::default());
-    db.get_or_create_user(CHAT, 7).await.unwrap();
-
-    Mock::given(method("GET"))
-        .and(path("/api/v1/friendships/1/following/"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"users": [], "big_list": false})),
-        )
-        .mount(&ig_server)
-        .await;
-
-    let login = |update_id: i64, mid: i64, text: &str| {
-        json!({
-            "update_id": update_id,
-            "message": { "message_id": mid, "chat": { "id": CHAT }, "from": { "id": 7 }, "text": text }
-        })
-    };
-
-    // first login: same cookies twice
-    for (i, text) in [
-        "sessionid=S; csrftoken=C; ds_user_id=1",
-        "sessionid=S; csrftoken=C; ds_user_id=1",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let id = i as i64 + 1;
-        bot::handle_update(
-            &db,
-            &tg,
-            &cfg,
-            &st,
-            serde_json::from_value(login(id, 10 + id, "/login")).unwrap(),
-        )
-        .await
-        .unwrap();
-        bot::handle_update(
-            &db,
-            &tg,
-            &cfg,
-            &st,
-            serde_json::from_value(login(id + 10, 20 + id, text)).unwrap(),
-        )
-        .await
-        .unwrap();
-        bot::handle_update(
-            &db,
-            &tg,
-            &cfg,
-            &st,
-            serde_json::from_value(login(id + 20, 30 + id, "skip")).unwrap(),
-        )
-        .await
-        .unwrap();
-    }
-
-    let sets = db.list_cookie_sets(1).await.unwrap();
-    let own: Vec<_> = sets.iter().filter(|s| s.user_id == 1).collect();
-    assert_eq!(own.len(), 1, "only one 'default' set expected, got {own:?}");
-    assert_eq!(own[0].name, "default");
-    assert!(own[0].cookies.contains("sessionid=S"));
-}
-
-/// Regression: a second (different) cookie set gets its own distinguishable
-/// name — the flow asks for one instead of silently duplicating "default".
-#[tokio::test]
-async fn second_cookie_set_gets_unique_name() {
-    let tg_server = MockServer::start().await;
-    let ig_server = MockServer::start().await;
-    mount_tg(&tg_server).await;
-
-    let db = Db::open(":memory:").unwrap();
-    db.migrate().unwrap();
-    let cfg = cfg(&tg_server.uri(), &ig_server.uri());
-    let tg = Arc::new(Tg::new(TOKEN, &cfg.tg_base_url).unwrap());
-    let st = Arc::new(State::default());
-    db.get_or_create_user(CHAT, 7).await.unwrap();
-
-    Mock::given(method("GET"))
-        .and(path("/api/v1/friendships/1/following/"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"users": [], "big_list": false})),
-        )
-        .mount(&ig_server)
-        .await;
-
-    let upd = |id: i64, mid: i64, text: &str| {
-        json!({
-            "update_id": id,
-            "message": { "message_id": mid, "chat": { "id": CHAT }, "from": { "id": 7 }, "text": text }
-        })
-    };
-    // first login: no name step, saved as "default"
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(upd(1, 10, "/login")).unwrap(),
-    )
-    .await
-    .unwrap();
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(upd(2, 11, "sessionid=S1; csrftoken=C1; ds_user_id=1")).unwrap(),
-    )
-    .await
-    .unwrap();
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(upd(3, 12, "skip")).unwrap(),
-    )
-    .await
-    .unwrap();
-    let all_sets = db.list_cookie_sets(1).await.unwrap();
-    let own: Vec<_> = all_sets.into_iter().filter(|s| s.user_id == 1).collect();
-    assert_eq!(own.len(), 1);
-    assert_eq!(own[0].name, "default");
-
-    // second login with DIFFERENT cookies: name step appears
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(upd(4, 13, "/login")).unwrap(),
-    )
-    .await
-    .unwrap();
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(upd(5, 14, "sessionid=S2; csrftoken=C2; ds_user_id=2")).unwrap(),
-    )
-    .await
-    .unwrap();
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(upd(6, 15, "skip")).unwrap(),
-    )
-    .await
-    .unwrap();
-
-    let sent = tg_server.received_requests().await.unwrap();
-    let prompt = sent
-        .iter()
-        .filter(|r| r.url.path().ends_with("/sendMessage"))
-        .rev()
-        .find(|_| true)
-        .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok())
-        .unwrap();
-    assert!(
-        prompt["text"]
-            .as_str()
-            .unwrap()
-            .contains("Name this cookie set"),
-        "{prompt}"
-    );
-
-    // give it a name
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(upd(7, 16, "work")).unwrap(),
-    )
-    .await
-    .unwrap();
-    let own: Vec<_> = db
-        .list_cookie_sets(1)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|s| s.user_id == 1)
-        .collect();
-    assert_eq!(own.len(), 2);
-    assert!(
-        own.iter()
-            .any(|s| s.name == "default" && s.cookies.contains("S1"))
-    );
-    assert!(
-        own.iter()
-            .any(|s| s.name == "work" && s.cookies.contains("S2"))
-    );
-
-    // same cookies again -> updates in place, no third set
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(upd(8, 17, "/login")).unwrap(),
-    )
-    .await
-    .unwrap();
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(upd(9, 18, "sessionid=S2; csrftoken=C2; ds_user_id=2")).unwrap(),
-    )
-    .await
-    .unwrap();
-    bot::handle_update(
-        &db,
-        &tg,
-        &cfg,
-        &st,
-        serde_json::from_value(upd(10, 19, "skip")).unwrap(),
-    )
-    .await
-    .unwrap();
-    let own: Vec<_> = db
-        .list_cookie_sets(1)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|s| s.user_id == 1)
-        .collect();
-    assert_eq!(own.len(), 2, "same cookies must update in place: {own:?}");
 }

@@ -22,26 +22,26 @@
 cargo install gra
 ```
 
-or use the Docker image (Alpine, ~9 MB binary):
+or use the Docker image (see [Docker](/guide/docker)):
 
 ```sh
-docker run --rm -v "$PWD/data:/data" \
-  ghcr.io/maxylev/gra:latest \
-  --bot-token <TOKEN>
+docker run -d --name gra -v "$PWD/data:/data" -e GRA_BOT_TOKEN="<TOKEN>" \
+  --restart unless-stopped ghcr.io/maxylev/gra:latest
 ```
 
 ## Configure
 
-Create a `gra.toml` next to the binary (see [Configuration](/guide/configuration)
+Create `gra.toml` in the working directory (see [Configuration](/guide/configuration)
 for every option):
 
 ```toml
 bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
 db_path   = "gra.db"
+allowed_user_ids = [11111111]   # recommended: only you can use the bot
 ```
 
-The token can also come from the `GRA_BOT_TOKEN` environment variable or the
-`--bot-token` flag — it is never hard-coded.
+The token can also come from `GRA_BOT_TOKEN` or `--bot-token`. Your Telegram
+id is shown by `/whoami`.
 
 ## Run
 
@@ -64,17 +64,18 @@ Bot:   🔑 Add cookies — send k=v; k2=v2, a cookies.txt file, or a table
 You:   sessionid=...; csrftoken=...; ds_user_id=...
 Bot:   ✅ Cookies parsed (3 fields) — send your User-Agent or ⏭ Skip
 You:   ⏭ Skip
-Bot:   ✅ Authenticated as Instagram id 123456789
+Bot:   🔑 Cookies saved as default ⭐ (your default)
+       ✅ Authenticated as Instagram id 123456789
 
-You:   /add heyhelen_asmr
-Bot:   👤 heyhelen_asmr — 40017 followers · 24 following · 120 posts
+You:   /add natgeo
+Bot:   👤 natgeo — 283,000,000 followers · 150 following · 30,000 posts
        Track it?  [✅ Track]  [❌ Cancel]
 You:   ✅ Track
-Bot:   ✅ Tracking heyhelen_asmr — every 30m
+Bot:   ✅ Tracking natgeo — every 30m
 
-…a few minutes later, when a new post appears:
-Bot:   🆕 heyhelen_asmr posted  [photo]  ❤️ 1.2K · 💬 34 · 🕒 2m ago
-       https://www.instagram.com/p/AbC123/
+…when a new post appears:
+Bot:   🆕 natgeo posted  [photo]  ❤️ 1.2K · 💬 34 · 🕒 2m ago
+       🔗 https://www.instagram.com/p/AbC123/
 ```
 
 From then on the daemon polls the account on your chosen interval, records
@@ -85,7 +86,7 @@ the bot, no config editing needed.
 ## Check connectivity first
 
 ```sh
-gra doctor --cookies "sessionid=...; csrftoken=...; ds_user_id=..." --username someuser
+gra doctor --cookies file:./cookies.txt --username natgeo
 ```
 
 `doctor` verifies that the cookies authenticate and that the profile is
@@ -95,10 +96,10 @@ fetchable before you run the daemon.
 
 For every tracked account, at its configured interval, the daemon:
 
-1. fetches profile info (followers, following, posts) and records a stats row;
-2. looks for posts newer than the last seen one — downloads media and sends it
-   to the chat (albums for carousels);
+1. fetches profile info (followers, following, posts) and records changes;
+2. looks for posts newer than the last delivered one, downloads the media and
+   sends it to the chat (albums for carousels), oldest first;
 3. checks active stories (when cookies are available) and sends new ones;
-4. stores what was delivered, so nothing is ever sent twice.
+4. remembers what was delivered, so nothing is sent twice.
 
 Only **new** content is delivered — there is no backfill.

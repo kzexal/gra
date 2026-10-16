@@ -1,298 +1,318 @@
+//! Background scheduler: checks due accounts and delivers new posts/stories.
+//!
+//! Delivery is at-least-once per item. Media that can't be sent (too large,
+//! videos disabled, upload rejected) falls back to the caption with a link; if
+//! even that fails, the check errors and the item is retried next time.
+
 use crate::config::Config;
-use crate::db::{Account, Db};
-use crate::fmt;
-use crate::ig::{IgSession, MAX_UPLOAD_BYTES};
-use crate::tg::{MediaGroupItem, Tg};
+use crate::db::{Account, Db, DueAccount, MediaKind as Kind};
+use crate::ig::{Download, IgSession};
+use crate::render;
+use crate::tg::{Media, MediaKind, Tg};
+use crate::unix_now;
 use anyhow::Result;
 use instagram::models::{MediaItem, StoryItem};
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{error, warn};
 
-/// How many recent items we look at to detect new posts.
+/// How many recent posts are fetched to find new ones.
 const POSTS_WINDOW: usize = 24;
 
-pub async fn run(db: Arc<Db>, tg: Arc<Tg>, cfg: Config) {
-    let mut ticker = tokio::time::interval(Duration::from_secs(cfg.tick_secs.max(5)));
+/// Run forever, checking due accounts every `tick_secs`.
+pub async fn run(db: Arc<Db>, tg: Arc<Tg>, cfg: Arc<Config>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(cfg.tick_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // account_id -> when we last notified the user about a failing account
-    let mut notified: HashMap<i64, Instant> = HashMap::new();
-    let sem = Arc::new(Semaphore::new(cfg.max_concurrent_checks.max(1)));
-
+    let limit = Arc::new(Semaphore::new(cfg.max_concurrent_checks));
     loop {
         ticker.tick().await;
-        let now = fmt::unix_now();
-        let due = match db.due_accounts(now).await {
-            Ok(d) => d,
+        let due = match db.due_accounts(unix_now()).await {
+            Ok(due) => due,
             Err(e) => {
-                error!("due_accounts query failed: {e:#}");
+                error!("loading due accounts failed: {e:#}");
                 continue;
             }
         };
-        if due.is_empty() {
-            continue;
+        let mut checks = JoinSet::new();
+        for due in due {
+            let (db, tg, cfg, limit) = (db.clone(), tg.clone(), cfg.clone(), limit.clone());
+            checks.spawn(async move {
+                let Ok(_permit) = limit.acquire_owned().await else {
+                    return;
+                };
+                process(&db, &tg, &cfg, &due).await;
+            });
         }
-        let mut handles = Vec::with_capacity(due.len());
-        for d in due {
-            let permit = match sem.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => break,
-            };
-            let db = db.clone();
-            let tg = tg.clone();
-            let cfg = cfg.clone();
-            handles.push(tokio::spawn(async move {
-                let _permit = permit;
-                let res = check_account(&db, &tg, &cfg, d.account.clone(), d.user.clone()).await;
-                (d, res)
-            }));
-        }
-        for h in handles {
-            let (d, res) = match h.await {
-                Ok(x) => x,
-                Err(e) => {
-                    error!("check task panicked: {e}");
-                    continue;
-                }
-            };
-            match res {
-                Ok(()) => {}
-                Err(e) => {
-                    let err = format!("{e:#}");
-                    error!("check @{} failed: {}", d.account.username, err);
-                    let already = notified
-                        .get(&d.account.id)
-                        .map(|t| t.elapsed() < Duration::from_secs(3600))
-                        .unwrap_or(false);
-                    let _ = db
-                        .set_account_error(d.account.id, Some(&fmt::truncate(&err, 200)))
-                        .await;
-                    if !already {
-                        notified.insert(d.account.id, Instant::now());
-                        let text = format!(
-                            "⚠️ {} check failed\n<code>{}</code>\n\nI'll retry automatically.",
-                            fmt::ig_link(&d.account.username),
-                            fmt::esc(&fmt::truncate(&err, 300))
-                        );
-                        let _ = tg
-                            .send_message(d.user.tg_chat_id, &text, None, None, true)
-                            .await;
-                    }
-                }
+        while let Some(res) = checks.join_next().await {
+            if let Err(e) = res {
+                error!("account check task panicked: {e}");
             }
         }
     }
 }
 
-/// One full poll of a single account: profile stats + new posts + new stories.
-pub async fn check_account(
-    db: &Arc<Db>,
-    tg: &Arc<Tg>,
-    cfg: &Config,
-    account: Account,
-    user: crate::db::User,
-) -> Result<()> {
-    let now = fmt::unix_now();
-    let (cookies, ua) = db.resolve_credentials(&user, &account).await?;
-    let has_cookies = !cookies.is_empty();
-    let session = IgSession::new(
-        if ua.is_empty() {
-            instagram::UA_DEFAULT.to_string()
-        } else {
-            ua
-        },
-        cookies,
+/// Check one account and record/report the outcome.
+pub async fn process(db: &Arc<Db>, tg: &Tg, cfg: &Config, due: &DueAccount) {
+    if let Err(e) = check_account(db, tg, cfg, due).await {
+        report_failure(db, tg, due, &e).await;
+    }
+}
+
+/// Store the error and tell the user — once, when the account starts failing.
+async fn report_failure(db: &Arc<Db>, tg: &Tg, due: &DueAccount, e: &anyhow::Error) {
+    let acc = &due.account;
+    let err = format!("{e:#}");
+    error!("check of {} failed: {err}", acc.username);
+    if let Err(e) = db
+        .fail_check(acc.id, unix_now(), &render::truncate(&err, 200))
+        .await
+    {
+        error!("storing check error failed: {e:#}");
+    }
+    if acc.error.is_none() {
+        let text = format!(
+            "⚠️ {} check failed\n<code>{}</code>\n\nI'll keep retrying on its interval.",
+            render::ig_link(&acc.username),
+            render::esc(&render::truncate(&err, 300))
+        );
+        if let Err(e) = tg.send_message(due.chat_id, &text, None, false).await {
+            warn!("failure notice for {} not sent: {e:#}", acc.username);
+        }
+    }
+}
+
+/// One full check of an account: profile + stats, new posts, new stories.
+pub async fn check_account(db: &Arc<Db>, tg: &Tg, cfg: &Config, due: &DueAccount) -> Result<()> {
+    let acc = &due.account;
+    let now = unix_now();
+    let creds = db.account_credentials(acc.id).await?;
+    let session = IgSession::new(cfg, &creds)?;
+
+    let profile = session.profile(&acc.username).await?;
+    db.update_account_profile(acc.id, &profile).await?;
+    if acc.settings.track_stats {
+        db.record_stats(acc.id, now, &profile).await?;
+    }
+
+    let sender = Sender {
+        tg,
+        session: &session,
         cfg,
-    );
-
-    let info = session.account_info(&account.username).await?;
-    db.update_account_meta(account.id, &info).await?;
-
-    // Record counts on every check — the history powers the stats trends.
-    db.record_stats(account.id, now, info.followers, info.following, info.posts)
-        .await?;
-
-    if account.settings.send_posts {
+        chat_id: due.chat_id,
+        acc,
+    };
+    if acc.settings.send_posts {
         let posts = session
-            .recent_posts(&info.id, &info.username, POSTS_WINDOW)
+            .recent_posts(&profile.id, &profile.username, POSTS_WINDOW)
             .await?;
-        let mut fresh: Vec<&MediaItem> = posts
-            .iter()
-            .filter(|p| p.timestamp.is_some_and(|t| t > account.last_post_ts))
-            .collect();
-        fresh.sort_by_key(|p| p.timestamp.unwrap_or(0));
-        fresh.truncate(cfg.max_send_per_check);
+        deliver_posts(db, &sender, posts).await?;
+    }
+    if acc.settings.send_stories && !creds.is_anonymous() {
+        // Stories need a session that can see them; a failure here shouldn't
+        // block posts and stats.
+        match session.active_stories(&profile.id, &profile.username).await {
+            Ok(stories) => deliver_stories(db, &sender, stories).await?,
+            Err(e) => warn!("stories of {} unavailable: {e:#}", acc.username),
+        }
+    }
 
-        let mut max_ts = account.last_post_ts;
-        for item in fresh {
-            if db.is_delivered(account.id, "post", &item.shortcode).await? {
-                continue;
+    db.finish_check(acc.id, now).await
+}
+
+/// Deliver posts newer than the watermark, oldest first, up to the per-check cap.
+async fn deliver_posts(db: &Arc<Db>, sender: &Sender<'_>, posts: Vec<MediaItem>) -> Result<()> {
+    let acc = sender.acc;
+    let mut fresh: Vec<(i64, MediaItem)> = posts
+        .into_iter()
+        .filter(|p| !p.shortcode.is_empty())
+        .filter_map(|p| {
+            p.timestamp
+                .filter(|ts| *ts > acc.last_post_ts)
+                .map(|ts| (ts, p))
+        })
+        .collect();
+    fresh.sort_by_key(|(ts, _)| *ts);
+
+    let mut sent = 0;
+    for (ts, item) in fresh {
+        if db.is_delivered(acc.id, Kind::Post, &item.shortcode).await? {
+            continue;
+        }
+        if sent == sender.cfg.max_send_per_check {
+            break; // the rest goes out on the next check
+        }
+        sender.post(&item).await?;
+        db.mark_delivered(acc.id, Kind::Post, &item.shortcode, Some(ts))
+            .await?;
+        sent += 1;
+    }
+    Ok(())
+}
+
+async fn deliver_stories(
+    db: &Arc<Db>,
+    sender: &Sender<'_>,
+    mut stories: Vec<StoryItem>,
+) -> Result<()> {
+    let acc = sender.acc;
+    stories.sort_by_key(|s| s.timestamp.unwrap_or(0));
+    for story in stories {
+        let Some(key) = story.id.clone().or_else(|| story.code.clone()) else {
+            continue;
+        };
+        if db.is_delivered(acc.id, Kind::Story, &key).await? {
+            continue;
+        }
+        sender.story(&story, &key).await?;
+        db.mark_delivered(acc.id, Kind::Story, &key, None).await?;
+    }
+    Ok(())
+}
+
+/// Where a media file comes from and what it will be called.
+struct Source {
+    kind: MediaKind,
+    url: String,
+    filename: String,
+}
+
+/// Everything needed to deliver one account's media to its chat.
+struct Sender<'a> {
+    tg: &'a Tg,
+    session: &'a IgSession,
+    cfg: &'a Config,
+    chat_id: i64,
+    acc: &'a Account,
+}
+
+impl Sender<'_> {
+    async fn post(&self, item: &MediaItem) -> Result<()> {
+        let base = &item.shortcode;
+        let file = |kind: MediaKind, suffix: &str| format!("{base}{suffix}.{}", kind.extension());
+        let mut sources = Vec::new();
+        if item.carousel.is_empty() {
+            if let Some(v) = &item.video {
+                sources.push(Source {
+                    kind: MediaKind::Video,
+                    url: v.url.clone(),
+                    filename: file(MediaKind::Video, ""),
+                });
+            } else if let Some(img) = &item.image {
+                sources.push(Source {
+                    kind: MediaKind::Photo,
+                    url: img.url.clone(),
+                    filename: file(MediaKind::Photo, ""),
+                });
             }
-            if item.shortcode.is_empty() {
-                max_ts = max_ts.max(item.timestamp.unwrap_or(0));
-                continue;
-            }
-            match send_post(tg, &session, cfg, &account, &user, item).await {
-                Ok(()) => {
-                    db.mark_delivered(account.id, "post", &item.shortcode, now)
-                        .await?;
-                    max_ts = max_ts.max(item.timestamp.unwrap_or(0));
+        } else {
+            for e in &item.carousel {
+                let suffix = format!("_{:02}", e.index);
+                if let Some(v) = &e.video {
+                    sources.push(Source {
+                        kind: MediaKind::Video,
+                        url: v.url.clone(),
+                        filename: file(MediaKind::Video, &suffix),
+                    });
+                } else if let Some(img) = &e.image {
+                    sources.push(Source {
+                        kind: MediaKind::Photo,
+                        url: img.url.clone(),
+                        filename: file(MediaKind::Photo, &suffix),
+                    });
                 }
+            }
+        }
+        let caption = render::post_caption(&self.acc.username, item);
+        self.deliver(caption, sources).await
+    }
+
+    async fn story(&self, story: &StoryItem, key: &str) -> Result<()> {
+        let source = match (&story.video, &story.image) {
+            (Some(v), _) => Some((MediaKind::Video, v.url.clone())),
+            (None, Some(img)) => Some((MediaKind::Photo, img.url.clone())),
+            (None, None) => None,
+        };
+        let sources = source
+            .map(|(kind, url)| Source {
+                kind,
+                url,
+                filename: format!("{key}.{}", kind.extension()),
+            })
+            .into_iter()
+            .collect();
+        let caption = render::story_caption(&self.acc.username, story);
+        self.deliver(caption, sources).await
+    }
+
+    /// Download what can be sent and upload it; fall back to a text message
+    /// when nothing (or not everything) could be uploaded.
+    async fn deliver(&self, caption: String, sources: Vec<Source>) -> Result<()> {
+        let mut media = Vec::new();
+        let mut skipped: Option<&str> = sources.is_empty().then_some("no media found");
+        for src in sources {
+            if src.kind == MediaKind::Video && !self.acc.settings.send_videos {
+                skipped = Some("videos are turned off for this account");
+                continue;
+            }
+            match self
+                .session
+                .download(&src.url, src.kind.max_upload_bytes())
+                .await
+            {
+                Ok(Download::Bytes(bytes)) => media.push(Media {
+                    kind: src.kind,
+                    bytes,
+                    filename: src.filename,
+                }),
+                Ok(Download::TooLarge) => skipped = Some("media too large for Telegram"),
+                Err(e) => {
+                    warn!("download for {} failed: {e:#}", self.acc.username);
+                    skipped = Some("media could not be downloaded");
+                }
+            }
+        }
+
+        let caption = match skipped {
+            Some(reason) => caption + &render::media_skipped_note(reason),
+            None => caption,
+        };
+        if !media.is_empty() {
+            match self.upload(&caption, &media).await {
+                Ok(()) => return Ok(()),
                 Err(e) => warn!(
-                    "post {} by @{} not delivered: {e}",
-                    item.shortcode, account.username
+                    "upload for {} failed, sending text: {e:#}",
+                    self.acc.username
                 ),
             }
         }
-        if max_ts > account.last_post_ts {
-            db.set_last_post_ts(account.id, max_ts).await?;
-        }
+        let text = if media.is_empty() {
+            caption
+        } else {
+            caption + &render::media_skipped_note("media upload failed")
+        };
+        self.tg.send_message(self.chat_id, &text, None, true).await
     }
 
-    if account.settings.send_stories && has_cookies {
-        match session.active_stories(&info.id, &info.username).await {
-            Ok(mut stories) => {
-                stories.sort_by_key(|s| s.timestamp.unwrap_or(0));
-                for s in stories {
-                    let key = s.id.clone().or_else(|| s.code.clone()).unwrap_or_default();
-                    if key.is_empty() || db.is_delivered(account.id, "story", &key).await? {
-                        continue;
-                    }
-                    match send_story(tg, &session, cfg, &account, &user, &s).await {
-                        Ok(()) => {
-                            db.mark_delivered(account.id, "story", &key, now).await?;
-                        }
-                        Err(e) => warn!("story by @{} not delivered: {e}", account.username),
-                    }
+    /// Single item → photo/video; several → albums (a lone leftover is sent singly).
+    async fn upload(&self, caption: &str, media: &[Media]) -> Result<()> {
+        let mut caption = Some(caption);
+        for chunk in media.chunks(self.cfg.media_group_size) {
+            match chunk {
+                [single] => {
+                    self.tg
+                        .send_media(self.chat_id, single, caption.unwrap_or(""), true)
+                        .await?
+                }
+                _ => {
+                    self.tg
+                        .send_album(self.chat_id, chunk, caption, true)
+                        .await?
                 }
             }
-            Err(e) => {
-                // Stories need login/following; don't fail the whole check.
-                warn!("stories for @{} failed: {e:#}", account.username);
-            }
+            caption = None;
         }
+        Ok(())
     }
-
-    db.set_last_checked(account.id, now).await?;
-    if account.error.is_some() {
-        db.set_account_error(account.id, None).await?;
-    }
-    Ok(())
-}
-
-async fn send_post(
-    tg: &Tg,
-    session: &IgSession,
-    cfg: &Config,
-    acc: &Account,
-    user: &crate::db::User,
-    item: &MediaItem,
-) -> Result<()> {
-    let caption = fmt::post_caption(&acc.username, item);
-    let chat = user.tg_chat_id;
-    let base = if item.shortcode.is_empty() {
-        "media".to_string()
-    } else {
-        item.shortcode.clone()
-    };
-
-    if !item.carousel.is_empty() {
-        let mut entries: Vec<MediaGroupItem> = Vec::new();
-        for e in &item.carousel {
-            let url = e
-                .video
-                .as_ref()
-                .map(|v| v.url.clone())
-                .or_else(|| e.image.as_ref().map(|i| i.url.clone()));
-            let Some(url) = url else { continue };
-            match session.download(&url).await {
-                Ok(bytes) if bytes.len() <= MAX_UPLOAD_BYTES => entries.push(MediaGroupItem {
-                    is_video: e.video.is_some(),
-                    bytes,
-                    filename: format!(
-                        "{}_{:02}.{}",
-                        base,
-                        e.index,
-                        if e.video.is_some() { "mp4" } else { "jpg" }
-                    ),
-                }),
-                Ok(_) => warn!("carousel item too large, skipped: {url:.80}"),
-                Err(e) => warn!("carousel item download failed: {e}"),
-            }
-        }
-        if entries.is_empty() {
-            anyhow::bail!("no carousel media could be downloaded");
-        }
-        for (i, chunk) in entries.chunks(cfg.media_group_size).enumerate() {
-            let cap = if i == 0 { Some(caption.as_str()) } else { None };
-            tg.send_media_group(chat, chunk.to_vec(), cap, false)
-                .await?;
-        }
-    } else if let Some(v) = &item.video {
-        let bytes = session.download(&v.url).await?;
-        if bytes.len() > MAX_UPLOAD_BYTES {
-            oversized(tg, chat, &caption).await?;
-        } else {
-            tg.send_video(chat, bytes, &format!("{base}.mp4"), &caption, false)
-                .await?;
-        }
-    } else if let Some(img) = &item.image {
-        let bytes = session.download(&img.url).await?;
-        if bytes.len() > MAX_UPLOAD_BYTES {
-            oversized(tg, chat, &caption).await?;
-        } else {
-            tg.send_photo(chat, bytes, &format!("{base}.jpg"), &caption, false)
-                .await?;
-        }
-    } else {
-        anyhow::bail!("post has no downloadable media");
-    }
-    Ok(())
-}
-
-async fn send_story(
-    tg: &Tg,
-    session: &IgSession,
-    _cfg: &Config,
-    acc: &Account,
-    user: &crate::db::User,
-    story: &StoryItem,
-) -> Result<()> {
-    let caption = fmt::story_caption(&acc.username, story);
-    let chat = user.tg_chat_id;
-    let key = story
-        .id
-        .clone()
-        .or_else(|| story.code.clone())
-        .unwrap_or_else(|| "story".to_string());
-
-    if let Some(v) = &story.video {
-        let bytes = session.download(&v.url).await?;
-        if bytes.len() > MAX_UPLOAD_BYTES {
-            oversized(tg, chat, &caption).await?;
-        } else {
-            tg.send_video(chat, bytes, &format!("{key}.mp4"), &caption, false)
-                .await?;
-        }
-    } else if let Some(img) = &story.image {
-        let bytes = session.download(&img.url).await?;
-        if bytes.len() > MAX_UPLOAD_BYTES {
-            oversized(tg, chat, &caption).await?;
-        } else {
-            tg.send_photo(chat, bytes, &format!("{key}.jpg"), &caption, false)
-                .await?;
-        }
-    } else {
-        anyhow::bail!("story has no media");
-    }
-    Ok(())
-}
-
-/// Media too big for Telegram: deliver the caption as text instead.
-async fn oversized(tg: &Tg, chat: i64, caption: &str) -> Result<()> {
-    let text = format!("{caption}\n\n⚠️ <i>media is too large for Telegram, link above</i>");
-    tg.send_message(chat, &text, None, None, false).await?;
-    Ok(())
 }

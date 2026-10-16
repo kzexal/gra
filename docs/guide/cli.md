@@ -1,41 +1,35 @@
 # CLI & admin
 
+## `gra`
+
+Without a subcommand, `gra` runs the daemon: it connects to the bot,
+registers the command list, then long-polls Telegram and checks accounts
+until it receives SIGINT/SIGTERM. If an internal task stops unexpectedly the
+process exits with an error, so a supervisor (systemd, Docker
+`--restart`) can restart it.
+
 ## `gra doctor`
 
-Quick connectivity check for cookies / an Instagram account — useful before
-starting the daemon:
+Checks cookies and/or a profile before you run the daemon:
 
 ```sh
-gra doctor --cookies "sessionid=...; csrftoken=...; ds_user_id=..." --username someuser
-gra doctor --cookies cookies.txt --user-agent "Mozilla/5.0 ..."
+gra doctor --cookies file:./cookies.txt --username natgeo
+gra doctor --cookies "sessionid=...; csrftoken=...; ds_user_id=..." --user-agent "Mozilla/5.0 ..."
 ```
 
-Cookies can be a `k=v; k2=v2` string, cookies.txt content, or a browser
-cookie table.
-
-## `gra global add|list`
-
-The **global account catalog** is a server-owner feature, managed outside the
-bot (it is never shown to users). Entries are seeded at startup from
-`[[global_accounts]]` in the config, or added on demand:
-
-```sh
-gra global add heyhelen_asmr --interval 1800
-gra global list
-```
-
-`add` also fetches the profile so the catalog row carries current stats.
-Global accounts are informational/tooling entities: they are not polled and
-not visible in the bot. Regular users only see the accounts they added or
-subscribed to.
+`--cookies` accepts a `k=v; k2=v2` string, cookies.txt content, a browser
+cookie table, or `file:<path>`. Prefer `file:` to keep cookies out of your
+shell history. `doctor` exits with code 1 if the login test or the profile
+fetch fails.
 
 ## Logs
 
-By default logs go to stderr. Set `log_file` to also write to a file:
+Logs go to stderr unless `log_file` is set:
 
 ```toml
 log_file = "gra.log"   # gra.log.2026-08-10, rotated daily, 7 kept
 ```
 
-All failures are logged with their full error chain (`source`-style), and
-affected users are notified once per hour per account in the bot.
+Failures are logged with their full error chain. Users are notified in the
+bot once when an account starts failing; the account is then retried on its
+normal interval and the warning clears after the next successful check.

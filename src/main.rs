@@ -1,234 +1,187 @@
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
-use gra::config::{Cli, Cmd, Config, GlobalCmd};
+use gra::bot::{self, Bot};
+use gra::config::{Cli, Command, Config};
 use gra::db::Db;
-use gra::{bot, fmt, ig, poller, state, tg};
+use gra::ig::{Credentials, IgSession, read_cookies};
+use gra::{poller, tg};
+use std::path::Path;
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::rolling::{Builder as RollingBuilder, Rotation};
 use tracing_subscriber::EnvFilter;
+
+/// Rotated log files kept on disk.
+const MAX_LOG_FILES: usize = 7;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = Config::load(&cli)?;
-
-    let _log_guard = init_tracing(&cfg.log_level, &cfg.log_file)?;
-    match &cli.cmd {
-        Some(Cmd::Doctor {
+    let _log_guard = init_tracing(&cfg)?;
+    match cli.command {
+        Some(Command::Doctor {
             cookies,
             username,
             user_agent,
-        }) => return doctor(cookies, username.as_deref(), user_agent.as_deref(), &cfg).await,
-        Some(Cmd::Global(action)) => return global_cmd(action, &cfg).await,
-        None => {}
+        }) => doctor(&cfg, &cookies, username.as_deref(), user_agent).await,
+        None => serve(cfg).await,
     }
+}
 
+/// Run the daemon: bot listener + poller until a shutdown signal.
+async fn serve(cfg: Config) -> Result<()> {
+    let cfg = Arc::new(cfg);
     let db = Db::open(&cfg.db_path)?;
-    db.migrate()?;
-    db.migrate_legacy_user_cookies().await?;
-    db.dedupe_cookie_sets().await?;
-    db.seed_global_cookie_sets(&cfg.cookie_sets).await?;
-    db.seed_global_accounts(&cfg.global_accounts).await?;
+    db.sync_global_cookie_sets(&cfg.cookie_sets).await?;
     info!("database ready at {}", cfg.db_path);
 
     let tg = Arc::new(tg::Tg::new(&cfg.bot_token, &cfg.tg_base_url)?);
-    let me = tg.get_me().await?;
+    let me = tg.get_me().await.context("connecting to Telegram")?;
     info!(
         "connected as @{} ({})",
         me.username.as_deref().unwrap_or("?"),
         me.id
     );
     if let Err(e) = tg.delete_webhook().await {
-        error!("deleteWebhook failed (continuing with long polling): {e:#}");
+        warn!("deleteWebhook failed (long polling may not work): {e:#}");
     }
-    let commands = [
-        ("start", "Main menu"),
-        ("accounts", "Your tracked accounts"),
-        ("add", "Track a new account"),
-        ("remove", "Stop tracking an account"),
-        ("stats", "Follower & post statistics"),
-        ("settings", "Per-account settings"),
-        ("cookies", "Manage your Instagram cookies"),
-        ("defaults", "Defaults for new accounts"),
-        ("whoami", "Your configuration"),
-        ("help", "Help"),
-    ];
-    let commands: Vec<tg::BotCommand> = commands
+    let commands: Vec<_> = bot::COMMANDS
         .iter()
-        .map(|(c, d)| tg::BotCommand {
-            command: c.to_string(),
-            description: d.to_string(),
+        .map(|&(command, description)| tg::BotCommand {
+            command,
+            description,
         })
         .collect();
     if let Err(e) = tg.set_my_commands(&commands).await {
-        error!("setMyCommands failed: {e:#}");
+        warn!("setMyCommands failed: {e:#}");
     }
 
-    let st = Arc::new(state::State::default());
-    let cfg2 = cfg.clone();
-    let db2 = db.clone();
-    let tg2 = tg.clone();
-    let poller_task = tokio::spawn(async move { poller::run(db2, tg2, cfg2).await });
-    let listener_task = tokio::spawn(async move { bot::run_listener(db, tg, cfg, st).await });
-
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => info!("SIGINT received, shutting down"),
-        _ = async {
-            let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("install SIGTERM handler");
-            sig.recv().await;
-        } => info!("SIGTERM received, shutting down"),
-        r = poller_task => error!("poller exited unexpectedly: {r:?}"),
-        r = listener_task => error!("listener exited unexpectedly: {r:?}"),
-    }
-    Ok(())
-}
-
-/// Returns a guard that must be kept alive while the process runs.
-fn init_tracing(
-    level: &str,
-    log_file: &str,
-) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
-    let mk = || {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter.clone())
-            .with_target(false)
-            .compact()
+    let bot = Arc::new(Bot::new(db.clone(), tg.clone(), cfg.clone()));
+    let mut poller = tokio::spawn(poller::run(db, tg, cfg));
+    let mut listener = tokio::spawn(bot.run());
+    let outcome = tokio::select! {
+        signal = shutdown_signal() => {
+            info!("{signal} received, shutting down");
+            Ok(())
+        }
+        res = &mut poller => Err(anyhow!("poller stopped unexpectedly: {res:?}")),
+        res = &mut listener => Err(anyhow!("bot listener stopped unexpectedly: {res:?}")),
     };
-    if log_file.is_empty() {
-        mk().init();
-        Ok(None)
-    } else {
-        // Rotate daily, keep 7 files — long-running daemons need bounded logs.
-        // `log_file` is a file path; the appender wants (directory, prefix).
-        let path = std::path::Path::new(log_file);
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        std::fs::create_dir_all(dir)
-            .map_err(|e| anyhow::anyhow!("creating log dir {}: {e}", dir.display()))?;
-        let prefix = path.file_name().and_then(|n| n.to_str()).unwrap_or("gra");
-        let appender = tracing_appender::rolling::Builder::new()
-            .rotation(tracing_appender::rolling::Rotation::DAILY)
-            .max_log_files(7)
-            .filename_prefix(prefix)
-            .build(dir)
-            .map_err(|e| anyhow::anyhow!("opening log file {log_file}: {e}"))?;
-        let (non_blocking, guard) = tracing_appender::non_blocking(appender);
-        mk().with_writer(non_blocking).init();
-        Ok(Some(guard))
+    poller.abort();
+    listener.abort();
+    outcome.inspect_err(|e| error!("{e:#}"))
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() -> &'static str {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = match signal(SignalKind::terminate()) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("SIGTERM handler unavailable: {e}");
+            let _ = tokio::signal::ctrl_c().await;
+            return "SIGINT";
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => "SIGINT",
+        _ = term.recv() => "SIGTERM",
     }
 }
 
-/// `gra global add|list` — server-owner catalog, managed outside the bot.
-async fn global_cmd(action: &GlobalCmd, cfg: &Config) -> Result<()> {
-    let db = Db::open(&cfg.db_path)?;
-    db.migrate()?;
-    match action {
-        GlobalCmd::Add {
-            username,
-            interval_secs,
-        } => {
-            let username = username.trim().trim_start_matches('@').to_lowercase();
-            let ga = gra::config::GlobalAccount {
-                username: username.clone(),
-                interval_secs: interval_secs.unwrap_or(1800),
-            };
-            if ga.interval_secs < 60 {
-                anyhow::bail!("interval_secs must be >= 60");
-            }
-            db.seed_global_accounts(std::slice::from_ref(&ga)).await?;
-            println!(
-                "✅ global account @{username} registered (interval {}s)",
-                ga.interval_secs
-            );
-            // fetch profile so the catalog row is informative
-            let session = ig::IgSession::new(instagram::UA_DEFAULT.to_string(), String::new(), cfg);
-            match session.account_info(&username).await {
-                Ok(info) => {
-                    db.update_global_account_meta(&username, &info).await?;
-                    println!(
-                        "   @{} — {} followers · {} following · {} posts",
-                        info.username, info.followers, info.following, info.posts
-                    );
-                }
-                Err(e) => println!("   ⚠️ could not fetch profile: {e}"),
-            }
-        }
-        GlobalCmd::List => {
-            let accounts = db.list_global_accounts().await?;
-            if accounts.is_empty() {
-                println!("global catalog is empty");
-            }
-            for a in &accounts {
-                println!(
-                    "@{:<30} {} followers · interval {}s · created {}",
-                    a.username,
-                    a.followers
-                        .map(|f| f.to_string())
-                        .unwrap_or_else(|| "?".into()),
-                    a.poll_interval_secs,
-                    fmt::dt(a.created_at)
-                );
-            }
-        }
-    }
-    Ok(())
+#[cfg(not(unix))]
+async fn shutdown_signal() -> &'static str {
+    let _ = tokio::signal::ctrl_c().await;
+    "Ctrl-C"
 }
 
-/// `gra doctor` — quick connectivity check for cookies / an account.
+/// Log to stderr, or to a daily-rotated file. Keep the guard alive until exit.
+fn init_tracing(cfg: &Config) -> Result<Option<WorkerGuard>> {
+    let filter = EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_new(&cfg.log_level))
+        .with_context(|| format!("invalid log_level {:?}", cfg.log_level))?;
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .compact();
+    let Some(path) = &cfg.log_file else {
+        builder.init();
+        return Ok(None);
+    };
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let prefix = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("log_file must name a file")?;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating log directory {}", dir.display()))?;
+    let appender = RollingBuilder::new()
+        .rotation(Rotation::DAILY)
+        .max_log_files(MAX_LOG_FILES)
+        .filename_prefix(prefix)
+        .build(dir)
+        .with_context(|| format!("opening log file {}", path.display()))?;
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    builder.with_ansi(false).with_writer(writer).init();
+    Ok(Some(guard))
+}
+
+/// `gra doctor`: verify cookies and/or fetch a profile.
 async fn doctor(
+    cfg: &Config,
     cookies: &str,
     username: Option<&str>,
-    user_agent: Option<&str>,
-    cfg: &Config,
+    user_agent: Option<String>,
 ) -> Result<()> {
-    let normalized = ig::parse_cookies_input(cookies)?;
-    println!("cookies parsed: {} fields", normalized.split(';').count());
-    let ua = user_agent.unwrap_or(instagram::UA_DEFAULT).to_string();
-    let session = ig::IgSession::new(ua, normalized, cfg);
-    let (ds_id, has_session) = ig::cookie_account(&session.cookies);
+    let creds = Credentials {
+        cookies: read_cookies(cookies)?,
+        ua: user_agent.unwrap_or_default(),
+    };
+    println!(
+        "cookies parsed: {} fields",
+        creds.cookies.split("; ").count()
+    );
+    let session = IgSession::new(cfg, &creds)?;
     let mut ok = true;
-    if let Some(id) = &ds_id {
-        if has_session {
-            match session.following_list(id, 1).await {
-                Ok(list) => {
-                    println!(
-                        "✅ authenticated as Instagram id {id} (following: {})",
-                        list.len()
-                    )
-                }
-                Err(e) => {
-                    println!("⚠️  login test failed: {e}");
-                    ok = false;
-                }
-            }
-        } else {
-            println!("⚠️  cookies have ds_user_id but no sessionid");
-        }
-    }
-    if let Some(u) = username {
-        match session.account_info(u).await {
-            Ok(info) => {
-                println!(
-                    "✅ @{} — {} — {} followers, {} following, {} posts{}",
-                    info.username,
-                    info.full_name.unwrap_or_default(),
-                    info.followers,
-                    info.following,
-                    info.posts,
-                    if info.is_private { " (private)" } else { "" }
-                );
-            }
+
+    let identity = creds.identity();
+    match (&identity.user_id, identity.has_session) {
+        (Some(id), true) => match session.following(id, 1).await {
+            Ok(_) => println!("✅ authenticated as Instagram id {id}"),
             Err(e) => {
-                println!("❌ profile fetch failed: {e}");
+                println!("❌ login test failed: {e:#}");
+                ok = false;
+            }
+        },
+        (Some(_), false) => println!("⚠️  cookies have ds_user_id but no sessionid"),
+        (None, _) => println!("⚠️  cookies have no ds_user_id (anonymous use only)"),
+    }
+
+    if let Some(u) = username {
+        match session.profile(u).await {
+            Ok(p) => println!(
+                "✅ {} — {} — {} followers, {} following, {} posts{}",
+                p.username,
+                p.full_name.unwrap_or_default(),
+                p.followers,
+                p.following,
+                p.posts,
+                if p.is_private { " (private)" } else { "" }
+            ),
+            Err(e) => {
+                println!("❌ profile fetch failed: {e:#}");
                 ok = false;
             }
         }
     }
+
     if !ok {
-        std::process::exit(1);
+        bail!("doctor found problems");
     }
     Ok(())
 }

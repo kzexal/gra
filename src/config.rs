@@ -1,9 +1,18 @@
-use anyhow::{Context, Result, bail};
-use clap::Parser;
-use serde::Deserialize;
-use std::path::PathBuf;
+//! Configuration: built-in defaults ← TOML file ← environment ← CLI flags.
 
-/// Poll interval presets offered in the bot (seconds -> label).
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+/// Config file used when neither `--config` nor `GRA_CONFIG` is given.
+pub const DEFAULT_CONFIG_PATH: &str = "gra.toml";
+
+/// Smallest poll interval accepted anywhere (seconds).
+pub const MIN_INTERVAL_SECS: i64 = 60;
+
+/// Poll interval presets offered in the bot: `(seconds, label)`.
 pub const INTERVALS: [(i64, &str); 9] = [
     (300, "5m"),
     (600, "10m"),
@@ -16,147 +25,123 @@ pub const INTERVALS: [(i64, &str); 9] = [
     (86400, "1d"),
 ];
 
-#[derive(Parser, Clone, Debug)]
+/// Whether `secs` is one of the [`INTERVALS`] presets.
+pub fn is_interval_preset(secs: i64) -> bool {
+    INTERVALS.iter().any(|(s, _)| *s == secs)
+}
+
+#[derive(Parser, Debug)]
 #[command(
     name = "gra",
     version,
     about = "Instagram -> Telegram bridge daemon",
-    long_about = "Tracks Instagram accounts, downloads new posts/stories and sends them to your \
-                  Telegram chat through a bot. Everything is configurable via config file, \
-                  environment variables or CLI flags."
+    long_about = "Tracks Instagram accounts, downloads new posts and stories and sends them to \
+                  Telegram chats through a bot. Settings come from the config file, environment \
+                  variables and CLI flags (highest precedence)."
 )]
 pub struct Cli {
-    /// Path to the TOML config file (default: ./gra.toml if present).
-    #[arg(long, short = 'c', global = true)]
+    /// TOML config file [default: ./gra.toml if present].
+    #[arg(long, short = 'c', env = "GRA_CONFIG", global = true)]
     pub config: Option<PathBuf>,
-    /// Telegram bot token (overrides config file / GRA_BOT_TOKEN).
-    #[arg(long, global = true)]
+    /// Telegram bot token.
+    #[arg(long, env = "GRA_BOT_TOKEN", global = true, hide_env_values = true)]
     pub bot_token: Option<String>,
-    /// SQLite database path or URI (overrides config / GRA_DB_PATH).
-    #[arg(long, global = true)]
+    /// SQLite database path or `file:` URI.
+    #[arg(long, env = "GRA_DB_PATH", global = true)]
     pub db_path: Option<String>,
     /// Scheduler tick in seconds.
-    #[arg(long, global = true)]
+    #[arg(long, env = "GRA_TICK_SECS", global = true)]
     pub tick_secs: Option<u64>,
-    /// Log level (trace|debug|info|warn|error).
-    #[arg(long, global = true)]
+    /// Log level or tracing filter (e.g. `info`, `gra=debug`).
+    #[arg(long, env = "GRA_LOG_LEVEL", global = true)]
     pub log_level: Option<String>,
+    /// Log file (rotated daily); empty logs to stderr only.
+    #[arg(long, env = "GRA_LOG_FILE", global = true)]
+    pub log_file: Option<PathBuf>,
     /// Comma-separated allowlist of Telegram user ids (empty = everyone).
-    #[arg(long, global = true)]
-    pub allowed_users: Option<String>,
+    #[arg(
+        long,
+        env = "GRA_ALLOWED_USER_IDS",
+        global = true,
+        value_delimiter = ','
+    )]
+    pub allowed_users: Option<Vec<i64>>,
 
-    /// Admin/utility subcommands.
     #[command(subcommand)]
-    pub cmd: Option<Cmd>,
+    pub command: Option<Command>,
 }
 
-#[derive(Parser, Clone, Debug)]
-pub enum Cmd {
-    /// Quick connectivity check for cookies / an Instagram account.
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Check cookies and/or fetch an Instagram profile, then exit.
     Doctor {
-        /// Cookies: 'k=v; k2=v2', cookies.txt content, or a cookie table.
+        /// Cookies: `k=v; k2=v2`, cookies.txt content, a cookie table, or `file:<path>`.
         #[arg(long)]
         cookies: String,
-        /// Instagram username to fetch (optional).
+        /// Instagram username to fetch.
         #[arg(long)]
         username: Option<String>,
-        /// User-Agent string (optional).
+        /// Browser User-Agent the cookies belong to.
         #[arg(long)]
         user_agent: Option<String>,
     },
-    /// Manage the server-owner global account catalog (added at startup from
-    /// the config or via this CLI; not shown in the bot).
-    #[command(subcommand)]
-    Global(GlobalCmd),
 }
 
-#[derive(Parser, Clone, Debug)]
-pub enum GlobalCmd {
-    /// Add an account to the global catalog.
-    Add {
-        /// Instagram username.
-        username: String,
-        /// Poll interval hint in seconds.
-        #[arg(long)]
-        interval_secs: Option<i64>,
-    },
-    /// List the global catalog.
-    List,
-}
-
-/// Final merged configuration. Every value is configurable.
-#[derive(Clone, Debug)]
+/// Final merged configuration.
+///
+/// Deliberately not `Debug`: it holds the bot token and global cookies.
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Telegram bot token (required). Env: GRA_BOT_TOKEN
+    /// Telegram bot token (required to run the daemon).
     pub bot_token: String,
-    /// SQLite database path or `file:` URI. Env: GRA_DB_PATH
+    /// SQLite database path or `file:` URI.
     pub db_path: String,
-    /// How often the scheduler wakes up (seconds).
+    /// How often the scheduler looks for due accounts (seconds).
     pub tick_secs: u64,
-    /// Delay between Instagram API pages (milliseconds).
+    /// Delay between paginated Instagram requests (milliseconds).
     pub ig_delay_ms: u64,
-    /// Extra pause between Instagram calls within one account check (seconds).
-    pub ig_extra_delay_secs: u64,
-    /// HTTP timeout for outbound requests (seconds).
+    /// Timeout for outbound HTTP requests (seconds).
     pub http_timeout_secs: u64,
-    /// Max concurrent account checks.
+    /// Maximum number of accounts checked in parallel.
     pub max_concurrent_checks: usize,
-    /// Log level for tracing.
+    /// Tracing filter, e.g. `info` or `gra=debug,warn`.
     pub log_level: String,
-    /// Optional log file (rotated daily). Empty = stderr only.
-    pub log_file: String,
-    /// Optional allowlist of Telegram user ids (empty = allow everyone).
+    /// Log file rotated daily (7 kept); `None` logs to stderr.
+    pub log_file: Option<PathBuf>,
+    /// Telegram user ids allowed to use the bot; empty allows everyone.
     pub allowed_user_ids: Vec<i64>,
-    /// Default poll interval for new accounts (seconds).
+    /// Defaults for new users (they can change their own in `/defaults`).
     pub default_interval_secs: i64,
-    /// Default: send new posts.
     pub default_send_posts: bool,
-    /// Default: send new stories (requires per-user cookies).
     pub default_send_stories: bool,
-    /// Default: send videos too (not just images).
     pub default_send_videos: bool,
-    /// Default: record follower/following counts on every check.
-    pub default_track_followers: bool,
-    /// Max media items delivered per account per check.
+    pub default_track_stats: bool,
+    /// Max posts delivered per account per check; the rest follow next check.
     pub max_send_per_check: usize,
-    /// Max media items per Telegram album (1-10).
+    /// Max items per Telegram album (2-10).
     pub media_group_size: usize,
-    /// Max users shown from the "my following" list.
+    /// Max entries loaded from a user's "following" list.
     pub max_follow_list: usize,
-    /// Telegram API base URL (overridable for tests / local servers).
+    /// Telegram Bot API base URL (overridable for tests / local Bot API server).
     pub tg_base_url: String,
-    /// Instagram API base URL (overridable for tests).
+    /// Instagram base URL (overridable for tests).
     pub ig_base_url: String,
-    /// Global (server-owner) cookie sets, shared by all users.
+    /// Server-owner cookie sets shared with every user as a fallback.
     pub cookie_sets: Vec<GlobalCookieSet>,
-    /// Global (server-owner) tracked accounts, subscribable by any user.
-    pub global_accounts: Vec<GlobalAccount>,
 }
 
-/// One shared cookie set defined by the server owner in the config file.
-#[derive(Clone, Debug, Deserialize)]
+/// A shared cookie set defined by the server owner.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GlobalCookieSet {
-    /// Display name shown in the bot (e.g. "owner").
+    /// Display name shown in the bot (unique among global sets).
     pub name: String,
-    /// 'k=v; k2=v2', cookies.txt content, or `file:./path.txt`.
+    /// `k=v; k2=v2`, cookies.txt content, a cookie table, or `file:<path>`.
     pub cookies: String,
-    /// Optional User-Agent; falls back to the default.
+    /// Browser User-Agent; empty uses the built-in default.
     #[serde(default)]
     pub ua: String,
-}
-
-/// One globally available account defined by the server owner.
-#[derive(Clone, Debug, Deserialize)]
-pub struct GlobalAccount {
-    /// Instagram username.
-    pub username: String,
-    /// Poll interval in seconds (default 1800).
-    #[serde(default = "default_interval")]
-    pub interval_secs: i64,
-}
-
-fn default_interval() -> i64 {
-    1800
 }
 
 impl Default for Config {
@@ -166,161 +151,111 @@ impl Default for Config {
             db_path: "gra.db".into(),
             tick_secs: 15,
             ig_delay_ms: 1200,
-            ig_extra_delay_secs: 2,
             http_timeout_secs: 60,
             max_concurrent_checks: 2,
             log_level: "info".into(),
-            log_file: String::new(),
+            log_file: None,
             allowed_user_ids: Vec::new(),
             default_interval_secs: 1800,
             default_send_posts: true,
             default_send_stories: true,
             default_send_videos: true,
-            default_track_followers: true,
+            default_track_stats: true,
             max_send_per_check: 5,
             media_group_size: 10,
             max_follow_list: 60,
             tg_base_url: "https://api.telegram.org".into(),
             ig_base_url: "https://www.instagram.com".into(),
             cookie_sets: Vec::new(),
-            global_accounts: Vec::new(),
-        }
-    }
-}
-
-/// Overlay loaded from the TOML file: `None` = keep current value.
-#[derive(Deserialize, Default)]
-struct Patch {
-    bot_token: Option<String>,
-    db_path: Option<String>,
-    tick_secs: Option<u64>,
-    ig_delay_ms: Option<u64>,
-    ig_extra_delay_secs: Option<u64>,
-    http_timeout_secs: Option<u64>,
-    max_concurrent_checks: Option<usize>,
-    log_level: Option<String>,
-    log_file: Option<String>,
-    allowed_user_ids: Option<Vec<i64>>,
-    default_interval_secs: Option<i64>,
-    default_send_posts: Option<bool>,
-    default_send_stories: Option<bool>,
-    default_send_videos: Option<bool>,
-    default_track_followers: Option<bool>,
-    max_send_per_check: Option<usize>,
-    media_group_size: Option<usize>,
-    max_follow_list: Option<usize>,
-    tg_base_url: Option<String>,
-    ig_base_url: Option<String>,
-    cookie_sets: Option<Vec<GlobalCookieSet>>,
-    global_accounts: Option<Vec<GlobalAccount>>,
-}
-
-impl Patch {
-    fn apply(self, c: &mut Config) {
-        macro_rules! set {
-            ($($f:ident),+) => { $( if let Some(v) = self.$f { c.$f = v; } )+ };
-        }
-        set!(
-            bot_token,
-            db_path,
-            tick_secs,
-            ig_delay_ms,
-            ig_extra_delay_secs,
-            http_timeout_secs,
-            max_concurrent_checks,
-            log_level,
-            log_file,
-            allowed_user_ids,
-            default_interval_secs,
-            default_send_posts,
-            default_send_stories,
-            default_send_videos,
-            default_track_followers,
-            max_send_per_check,
-            media_group_size,
-            max_follow_list,
-            tg_base_url,
-            ig_base_url
-        );
-        if let Some(v) = self.cookie_sets {
-            c.cookie_sets = v;
-        }
-        if let Some(v) = self.global_accounts {
-            c.global_accounts = v;
         }
     }
 }
 
 impl Config {
-    /// Merge: built-in defaults <- config file <- environment <- CLI flags.
+    /// Load the config file (if any), apply environment/CLI overrides and validate.
     pub fn load(cli: &Cli) -> Result<Self> {
-        let mut cfg = Config::default();
-
-        let path = cli
-            .config
-            .clone()
-            .or_else(|| std::env::var("GRA_CONFIG").ok().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("gra.toml"));
-        if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading config file {}", path.display()))?;
-            let patch: Patch = toml::from_str(&raw).context("parsing config file")?;
-            patch.apply(&mut cfg);
-        }
-
-        if let Ok(v) = std::env::var("GRA_BOT_TOKEN") {
-            cfg.bot_token = v;
-        }
-        if let Ok(v) = std::env::var("GRA_DB_PATH") {
-            cfg.db_path = v;
-        }
-        if let Ok(v) = std::env::var("GRA_TICK_SECS") {
-            cfg.tick_secs = v.parse().context("GRA_TICK_SECS must be a number")?;
-        }
-        if let Ok(v) = std::env::var("GRA_LOG_LEVEL") {
-            cfg.log_level = v;
-        }
-        if let Ok(v) = std::env::var("GRA_ALLOWED_USER_IDS") {
-            cfg.allowed_user_ids = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-        }
-
-        if let Some(v) = &cli.bot_token {
-            cfg.bot_token = v.clone();
-        }
-        if let Some(v) = &cli.db_path {
-            cfg.db_path = v.clone();
-        }
-        if let Some(v) = cli.tick_secs {
-            cfg.tick_secs = v;
-        }
-        if let Some(v) = &cli.log_level {
-            cfg.log_level = v.clone();
-        }
-        if let Some(v) = &cli.allowed_users {
-            cfg.allowed_user_ids = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-        }
-
-        cfg.validate(cli.cmd.is_none())?;
+        let mut cfg = match &cli.config {
+            Some(path) => Self::from_file(path)?,
+            None if Path::new(DEFAULT_CONFIG_PATH).exists() => {
+                Self::from_file(Path::new(DEFAULT_CONFIG_PATH))?
+            }
+            None => Self::default(),
+        };
+        cfg.apply_overrides(cli);
+        cfg.validate(cli.command.is_none())?;
         Ok(cfg)
     }
 
-    fn validate(&self, need_token: bool) -> Result<()> {
-        if need_token && self.bot_token.is_empty() {
-            bail!(
-                "no bot token configured: set bot_token in gra.toml, GRA_BOT_TOKEN, or --bot-token"
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config file {}", path.display()))?;
+        Self::from_toml(&raw).with_context(|| format!("parsing config file {}", path.display()))
+    }
+
+    pub fn from_toml(raw: &str) -> Result<Self> {
+        Ok(toml::from_str(raw)?)
+    }
+
+    /// Environment variables are folded into the CLI values by clap.
+    fn apply_overrides(&mut self, cli: &Cli) {
+        if let Some(v) = &cli.bot_token {
+            self.bot_token.clone_from(v);
+        }
+        if let Some(v) = &cli.db_path {
+            self.db_path.clone_from(v);
+        }
+        if let Some(v) = cli.tick_secs {
+            self.tick_secs = v;
+        }
+        if let Some(v) = &cli.log_level {
+            self.log_level.clone_from(v);
+        }
+        if let Some(v) = &cli.log_file {
+            self.log_file = (!v.as_os_str().is_empty()).then(|| v.clone());
+        }
+        if let Some(v) = &cli.allowed_users {
+            self.allowed_user_ids.clone_from(v);
+        }
+    }
+
+    /// Reject values the daemon cannot work with.
+    pub fn validate(&self, need_token: bool) -> Result<()> {
+        ensure!(
+            !need_token || !self.bot_token.is_empty(),
+            "no bot token configured: set bot_token in gra.toml, GRA_BOT_TOKEN, or --bot-token"
+        );
+        ensure!(!self.db_path.is_empty(), "db_path must not be empty");
+        ensure!(self.tick_secs >= 1, "tick_secs must be >= 1");
+        ensure!(
+            self.http_timeout_secs >= 1,
+            "http_timeout_secs must be >= 1"
+        );
+        ensure!(
+            self.default_interval_secs >= MIN_INTERVAL_SECS,
+            "default_interval_secs must be >= {MIN_INTERVAL_SECS}"
+        );
+        ensure!(
+            self.max_concurrent_checks >= 1,
+            "max_concurrent_checks must be >= 1"
+        );
+        ensure!(
+            self.max_send_per_check >= 1,
+            "max_send_per_check must be >= 1"
+        );
+        ensure!(
+            (2..=10).contains(&self.media_group_size),
+            "media_group_size must be 2-10 (Telegram album limits)"
+        );
+        ensure!(self.max_follow_list >= 1, "max_follow_list must be >= 1");
+        let mut names = HashSet::new();
+        for set in &self.cookie_sets {
+            let name = set.name.trim().to_lowercase();
+            ensure!(!name.is_empty(), "cookie_sets: name must not be empty");
+            ensure!(
+                names.insert(name),
+                "cookie_sets: duplicate name {:?}",
+                set.name
             );
-        }
-        if self.db_path.is_empty() {
-            bail!("db_path must not be empty");
-        }
-        if self.default_interval_secs < 60 {
-            bail!("default_interval_secs must be >= 60");
-        }
-        if self.max_concurrent_checks == 0 {
-            bail!("max_concurrent_checks must be >= 1");
-        }
-        if !(1..=10).contains(&self.media_group_size) {
-            bail!("media_group_size must be 1-10");
         }
         Ok(())
     }
@@ -331,62 +266,100 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_sane() {
+    fn defaults_are_valid() {
         let c = Config::default();
-        assert!(c.default_interval_secs >= 60);
-        assert!(c.bot_token.is_empty());
-        assert!(c.media_group_size <= 10);
-        assert_eq!(c.tg_base_url, "https://api.telegram.org");
+        c.validate(false).unwrap();
+        assert!(
+            c.validate(true).is_err(),
+            "token is required for the daemon"
+        );
     }
 
     #[test]
     fn toml_overrides_only_present_keys() {
-        let raw = r#"
+        let c = Config::from_toml(
+            r#"
 bot_token = "tok"
 db_path = "/data/x.db"
 tick_secs = 7
 allowed_user_ids = [1, 2]
-"#;
-        let patch: Patch = toml::from_str(raw).unwrap();
-        let mut c = Config::default();
-        patch.apply(&mut c);
+
+[[cookie_sets]]
+name = "owner"
+cookies = "sessionid=x"
+"#,
+        )
+        .unwrap();
         assert_eq!(c.bot_token, "tok");
         assert_eq!(c.db_path, "/data/x.db");
         assert_eq!(c.tick_secs, 7);
         assert_eq!(c.allowed_user_ids, vec![1, 2]);
-        // untouched keys keep defaults
+        assert_eq!(c.cookie_sets.len(), 1);
         assert_eq!(c.media_group_size, 10);
-        assert_eq!(c.tg_base_url, "https://api.telegram.org");
         assert_eq!(c.default_interval_secs, 1800);
+        c.validate(true).unwrap();
     }
 
     #[test]
-    fn load_rejects_empty_token() {
-        let cli = Cli::try_parse_from(["gra", "--config", "/nonexistent"]).unwrap();
-        assert!(Config::load(&cli).is_err());
+    fn example_config_matches_defaults() {
+        let c = Config::from_toml(include_str!("../gra.toml.example")).unwrap();
+        c.validate(false).unwrap();
+        let d = Config::default();
+        assert_eq!(c.db_path, d.db_path);
+        assert_eq!(c.tick_secs, d.tick_secs);
+        assert_eq!(c.media_group_size, d.media_group_size);
+        assert_eq!(c.default_interval_secs, d.default_interval_secs);
     }
 
     #[test]
-    fn doctor_does_not_need_token() {
+    fn unknown_keys_are_rejected() {
+        assert!(Config::from_toml("bot_tokn = \"typo\"").is_err());
+    }
+
+    #[test]
+    fn invalid_values_are_rejected() {
+        for raw in [
+            "media_group_size = 1",
+            "default_interval_secs = 10",
+            "max_concurrent_checks = 0",
+            "[[cookie_sets]]\nname = \"a\"\ncookies = \"x=1\"\n[[cookie_sets]]\nname = \"A\"\ncookies = \"y=1\"",
+        ] {
+            let c = Config::from_toml(raw).unwrap();
+            assert!(c.validate(false).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn cli_overrides_apply() {
         let cli = Cli::try_parse_from([
             "gra",
-            "--config",
-            "/nonexistent",
+            "--bot-token",
+            "t",
+            "--allowed-users",
+            "1,2",
             "doctor",
             "--cookies",
             "a=b",
         ])
         .unwrap();
-        let cfg = Config::load(&cli).unwrap();
-        assert!(cfg.bot_token.is_empty());
+        let mut c = Config::default();
+        c.apply_overrides(&cli);
+        assert_eq!(c.bot_token, "t");
+        assert_eq!(c.allowed_user_ids, vec![1, 2]);
+        assert!(matches!(cli.command, Some(Command::Doctor { .. })));
     }
 
     #[test]
-    fn intervals_sorted_ascending() {
-        let mut prev = 0;
-        for (secs, _) in INTERVALS {
-            assert!(secs > prev);
-            prev = secs;
-        }
+    fn missing_explicit_config_is_an_error() {
+        let cli = Cli::try_parse_from(["gra", "--config", "/nonexistent/gra.toml"]).unwrap();
+        assert!(Config::load(&cli).is_err());
+    }
+
+    #[test]
+    fn intervals_sorted_and_above_minimum() {
+        assert!(INTERVALS.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(INTERVALS[0].0 >= MIN_INTERVAL_SECS);
+        assert!(is_interval_preset(900));
+        assert!(!is_interval_preset(901));
     }
 }

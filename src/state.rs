@@ -1,133 +1,109 @@
-use crate::ig::IgFollow;
+//! Short-lived, in-memory conversation state per chat. Entries expire after
+//! [`TTL`] so abandoned flows don't linger (or keep pasted cookies around).
+
+use crate::ig::Followee;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-const FLOW_TTL: Duration = Duration::from_secs(10 * 60);
+pub const TTL: Duration = Duration::from_secs(10 * 60);
 
-/// What the bot is waiting for from a given chat.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// What the bot expects as the next text input in a chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Flow {
-    /// waiting for an Instagram username to track
+    /// An Instagram username or profile link to track.
     AddUsername,
-    /// waiting for cookies to be pasted
+    /// Cookies (text or a cookies.txt document).
     LoginCookies,
-    /// waiting for the browser User-Agent (or "skip")
-    LoginUa,
-    /// waiting for a name for the new cookie set (or "skip")
-    LoginName,
-    /// waiting for a new name for an existing cookie set
-    LoginRename(i64),
+    /// The browser User-Agent for already parsed cookies (or "skip").
+    LoginUa { cookies: String },
+    /// A name for the new cookie set (or "skip").
+    LoginName { cookies: String, ua: String },
+    /// A new name for an existing cookie set.
+    RenameCookieSet(i64),
+}
+
+/// A cached "following" list being browsed page by page.
+#[derive(Clone, Debug, Default)]
+pub struct FollowList {
+    pub items: Vec<Followee>,
+    pub page: usize,
 }
 
 #[derive(Default)]
 pub struct State {
-    flows: Mutex<HashMap<i64, (Flow, Instant)>>,
-    /// normalized cookies awaiting the User-Agent step of /login
-    pending_cookies: Mutex<HashMap<i64, (String, Instant)>>,
-    /// User-Agent awaiting the name step of /login
-    pending_ua: Mutex<HashMap<i64, (String, Instant)>>,
-    /// "who I follow" list cache per chat (for the add-from-following flow)
-    follows: Mutex<HashMap<i64, (Vec<IgFollow>, Instant)>>,
-    /// last visited page of the following list, per chat
-    follow_page: Mutex<HashMap<i64, usize>>,
+    flows: TtlMap<Flow>,
+    follows: TtlMap<FollowList>,
 }
 
 impl State {
-    pub fn set_flow(&self, chat_id: i64, f: Flow) {
-        self.flows
-            .lock()
-            .unwrap()
-            .insert(chat_id, (f, Instant::now()));
+    pub fn set_flow(&self, chat_id: i64, flow: Flow) {
+        self.flows.insert(chat_id, flow);
+    }
+
+    /// Remove and return the pending flow, if it hasn't expired.
+    pub fn take_flow(&self, chat_id: i64) -> Option<Flow> {
+        self.flows.take(chat_id)
     }
 
     pub fn clear_flow(&self, chat_id: i64) {
-        self.flows.lock().unwrap().remove(&chat_id);
+        self.flows.take(chat_id);
     }
 
-    pub fn take_flow(&self, chat_id: i64) -> Option<Flow> {
-        let mut m = self.flows.lock().unwrap();
-        let expired = m
-            .get(&chat_id)
-            .map(|(_, t)| t.elapsed() > FLOW_TTL)
-            .unwrap_or(true);
-        if expired {
-            m.remove(&chat_id);
-            return None;
-        }
-        m.remove(&chat_id).map(|(f, _)| f)
+    pub fn set_follows(&self, chat_id: i64, items: Vec<Followee>) {
+        self.follows.insert(chat_id, FollowList { items, page: 0 });
     }
 
-    pub fn set_follows(&self, chat_id: i64, list: Vec<IgFollow>) {
-        self.follows
-            .lock()
-            .unwrap()
-            .insert(chat_id, (list, Instant::now()));
+    /// The cached list with its page set to `page` (if still cached).
+    pub fn follows_at(&self, chat_id: i64, page: usize) -> Option<FollowList> {
+        self.follows.update(chat_id, |list| list.page = page)
     }
 
-    pub fn set_pending_cookies(&self, chat_id: i64, cookies: String) {
-        self.pending_cookies
-            .lock()
-            .unwrap()
-            .insert(chat_id, (cookies, Instant::now()));
+    /// The cached list at its last visited page.
+    pub fn follows(&self, chat_id: i64) -> Option<FollowList> {
+        self.follows.update(chat_id, |_| {})
     }
+}
 
-    pub fn set_pending_ua(&self, chat_id: i64, ua: String) {
-        self.pending_ua
-            .lock()
-            .unwrap()
-            .insert(chat_id, (ua, Instant::now()));
-    }
+/// A chat-keyed map whose entries expire [`TTL`] after their last write.
+struct TtlMap<V> {
+    inner: Mutex<HashMap<i64, (V, Instant)>>,
+}
 
-    pub fn take_pending_ua(&self, chat_id: i64) -> Option<String> {
-        let mut m = self.pending_ua.lock().unwrap();
-        let expired = m
-            .get(&chat_id)
-            .map(|(_, t)| t.elapsed() > FLOW_TTL)
-            .unwrap_or(true);
-        if expired {
-            m.remove(&chat_id);
-            return None;
-        }
-        m.remove(&chat_id).map(|(c, _)| c)
-    }
-
-    pub fn take_pending_cookies(&self, chat_id: i64) -> Option<String> {
-        let mut m = self.pending_cookies.lock().unwrap();
-        let expired = m
-            .get(&chat_id)
-            .map(|(_, t)| t.elapsed() > FLOW_TTL)
-            .unwrap_or(true);
-        if expired {
-            m.remove(&chat_id);
-            return None;
-        }
-        m.remove(&chat_id).map(|(c, _)| c)
-    }
-
-    pub fn get_follows(&self, chat_id: i64) -> Option<Vec<IgFollow>> {
-        let mut m = self.follows.lock().unwrap();
-        match m.get(&chat_id) {
-            Some((_, t)) if t.elapsed() > FLOW_TTL => {
-                m.remove(&chat_id);
-                None
-            }
-            Some((l, _)) => Some(l.clone()),
-            None => None,
+impl<V> Default for TtlMap<V> {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
         }
     }
+}
 
-    pub fn set_follow_page(&self, chat_id: i64, page: usize) {
-        self.follow_page.lock().unwrap().insert(chat_id, page);
+impl<V: Clone> TtlMap<V> {
+    /// Lock and drop expired entries. The map holds plain data, so a
+    /// poisoned lock is still consistent and safe to reuse.
+    fn lock(&self) -> MutexGuard<'_, HashMap<i64, (V, Instant)>> {
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, (_, at)| at.elapsed() <= TTL);
+        map
     }
 
-    pub fn follow_page(&self, chat_id: i64) -> usize {
-        self.follow_page
-            .lock()
-            .unwrap()
-            .get(&chat_id)
-            .copied()
-            .unwrap_or(0)
+    fn insert(&self, key: i64, value: V) {
+        self.lock().insert(key, (value, Instant::now()));
+    }
+
+    fn take(&self, key: i64) -> Option<V> {
+        self.lock().remove(&key).map(|(v, _)| v)
+    }
+
+    fn update(&self, key: i64, f: impl FnOnce(&mut V)) -> Option<V> {
+        let mut map = self.lock();
+        let (value, at) = map.get_mut(&key)?;
+        f(value);
+        *at = Instant::now();
+        Some(value.clone())
     }
 }
 
@@ -139,8 +115,27 @@ mod tests {
     fn flow_roundtrip() {
         let s = State::default();
         assert_eq!(s.take_flow(1), None);
-        s.set_flow(1, Flow::AddUsername);
-        assert_eq!(s.take_flow(1), Some(Flow::AddUsername));
+        s.set_flow(
+            1,
+            Flow::LoginUa {
+                cookies: "a=b".into(),
+            },
+        );
+        assert_eq!(
+            s.take_flow(1),
+            Some(Flow::LoginUa {
+                cookies: "a=b".into()
+            })
+        );
         assert_eq!(s.take_flow(1), None);
+    }
+
+    #[test]
+    fn follows_remember_page() {
+        let s = State::default();
+        assert!(s.follows(1).is_none());
+        s.set_follows(1, Vec::new());
+        assert_eq!(s.follows_at(1, 3).unwrap().page, 3);
+        assert_eq!(s.follows(1).unwrap().page, 3);
     }
 }

@@ -3,7 +3,6 @@ gra.toml
 *.db
 *.db-wal
 *.db-shm
-.gra-test
 output
 data
 .DS_Store

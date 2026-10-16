@@ -1,96 +1,153 @@
+//! Instagram access: profiles, posts, stories, the following list and media
+//! downloads, bound to one set of credentials.
+
 use crate::config::Config;
 use anyhow::{Context, Result, bail};
 use instagram::clean::{clean_media_item, clean_profile, clean_story, parse_cookies};
-use instagram::client::Client as IgClient;
+use instagram::client::Client as ApiClient;
 use instagram::models::{MediaItem, Source, StoryItem};
+use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Duration;
 use wreq_util::Emulation;
 
-/// Max media bytes Telegram accepts (multipart upload).
-pub const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+/// Referer sent with CDN downloads.
+const CDN_REFERER: &str = "https://www.instagram.com/";
+/// Upper bound on following-list pages fetched in one go.
+const MAX_FOLLOWING_PAGES: usize = 20;
 
+/// Cookies + User-Agent used for Instagram requests. Empty cookies = anonymous.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Credentials {
+    /// Normalized `k=v; k2=v2` cookie string.
+    pub cookies: String,
+    /// Browser User-Agent; empty uses [`instagram::UA_DEFAULT`].
+    pub ua: String,
+}
+
+impl Credentials {
+    pub fn anonymous() -> Self {
+        Self::default()
+    }
+
+    pub fn is_anonymous(&self) -> bool {
+        self.cookies.is_empty()
+    }
+
+    pub fn user_agent(&self) -> &str {
+        if self.ua.is_empty() {
+            instagram::UA_DEFAULT
+        } else {
+            &self.ua
+        }
+    }
+
+    pub fn identity(&self) -> CookieIdentity {
+        CookieIdentity::of(&self.cookies)
+    }
+}
+
+/// Who a cookie string logs in as.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CookieIdentity {
+    /// Instagram numeric user id (`ds_user_id`).
+    pub user_id: Option<String>,
+    /// Whether a `sessionid` cookie is present.
+    pub has_session: bool,
+}
+
+impl CookieIdentity {
+    pub fn of(cookies: &str) -> Self {
+        let map = parse_cookies(cookies);
+        Self {
+            user_id: map.get("ds_user_id").cloned(),
+            has_session: map.contains_key("sessionid"),
+        }
+    }
+
+    /// Both `ds_user_id` and `sessionid` are present.
+    pub fn is_complete(&self) -> bool {
+        self.user_id.is_some() && self.has_session
+    }
+}
+
+/// Public profile data and counters.
 #[derive(Clone, Debug)]
-pub struct IgAccountInfo {
+pub struct Profile {
     pub id: String,
     pub username: String,
     pub full_name: Option<String>,
-    pub bio: Option<String>,
     pub followers: i64,
     pub following: i64,
     pub posts: i64,
     pub is_private: bool,
-    pub avatar: Option<String>,
 }
 
+/// One entry of a "following" list.
 #[derive(Clone, Debug)]
-pub struct IgFollow {
+pub struct Followee {
     pub username: String,
     pub full_name: Option<String>,
     pub is_private: bool,
 }
 
-/// A scraping session bound to one user's cookies and user-agent.
+/// Result of a size-capped download.
+pub enum Download {
+    Bytes(Vec<u8>),
+    TooLarge,
+}
+
+/// A scraping session bound to one set of credentials.
 pub struct IgSession {
-    pub ua: String,
-    pub cookies: String,
+    api: ApiClient,
+    http: wreq::Client,
     base_url: String,
-    page_delay_ms: u64,
-    http_timeout: Duration,
+    cookie_header: String,
+    csrf_token: Option<String>,
+    page_delay: Duration,
 }
 
 impl IgSession {
-    pub fn new(ua: String, cookies: String, cfg: &Config) -> Self {
-        Self {
-            ua,
-            cookies,
-            base_url: cfg.ig_base_url.clone(),
-            page_delay_ms: cfg.ig_delay_ms,
-            http_timeout: Duration::from_secs(cfg.http_timeout_secs.max(10)),
-        }
+    pub fn new(cfg: &Config, creds: &Credentials) -> Result<Self> {
+        let cookies = parse_cookies(&creds.cookies);
+        let mut api = ApiClient::with_base(creds.user_agent(), &cookies, &cfg.ig_base_url)?;
+        api.page_delay_ms = cfg.ig_delay_ms;
+        let http = wreq::Client::builder()
+            .emulation(Emulation::Chrome149)
+            .timeout(Duration::from_secs(cfg.http_timeout_secs))
+            .user_agent(creds.user_agent())
+            .build()
+            .context("building Instagram HTTP client")?;
+        Ok(Self {
+            api,
+            http,
+            base_url: cfg.ig_base_url.trim_end_matches('/').to_string(),
+            cookie_header: creds.cookies.clone(),
+            csrf_token: cookies.get("csrftoken").cloned(),
+            page_delay: Duration::from_millis(cfg.ig_delay_ms),
+        })
     }
 
-    pub fn cookies_map(&self) -> HashMap<String, String> {
-        parse_cookies(&self.cookies)
-    }
-
-    pub fn client(&self) -> Result<IgClient> {
-        let mut c = IgClient::with_base(&self.ua, &self.cookies_map(), &self.base_url)?;
-        c.page_delay_ms = self.page_delay_ms;
-        Ok(c)
-    }
-
-    fn http(&self) -> Result<wreq::Client> {
-        Ok(wreq::Client::builder()
-            .emulation(Emulation::Chrome131)
-            .timeout(self.http_timeout)
-            .user_agent(&self.ua)
-            .build()?)
-    }
-
-    /// Profile info + follower/following/post counts.
-    pub async fn account_info(&self, username: &str) -> Result<IgAccountInfo> {
-        let raw = self.client()?.get_profile(username).await?;
+    /// Profile info with follower/following/post counts.
+    pub async fn profile(&self, username: &str) -> Result<Profile> {
+        let raw = self.api.get_profile(username).await?;
         let p = clean_profile(&raw);
-        let id = p.id.clone().unwrap_or_default();
-        if id.is_empty() {
-            bail!("profile has no id (blocked?)");
-        }
-        Ok(IgAccountInfo {
+        let Some(id) = p.id.filter(|id| !id.is_empty()) else {
+            bail!("profile @{username} has no id (blocked or not found?)");
+        };
+        Ok(Profile {
             id,
             username: p.username.unwrap_or_else(|| username.to_string()),
-            full_name: p.full_name,
-            bio: p.biography,
+            full_name: p.full_name.filter(|n| !n.is_empty()),
             followers: p.followers.unwrap_or(0),
             following: p.following.unwrap_or(0),
             posts: p.posts_count.unwrap_or(0),
             is_private: p.is_private.unwrap_or(false),
-            avatar: p.profile_pic_url_hd.or(p.profile_pic_url),
         })
     }
 
-    /// Latest posts (paginated up to `want` items).
+    /// Latest posts, paginated up to `want` items.
     pub async fn recent_posts(
         &self,
         user_id: &str,
@@ -98,7 +155,7 @@ impl IgSession {
         want: usize,
     ) -> Result<Vec<MediaItem>> {
         let feed = self
-            .client()?
+            .api
             .get_feed(user_id, username, Some(want as u64), &[], false)
             .await?;
         Ok(feed
@@ -108,135 +165,145 @@ impl IgSession {
             .collect())
     }
 
-    /// Currently active stories (requires cookies + following).
+    /// Currently active stories (needs cookies of an account that can see them).
     pub async fn active_stories(&self, user_id: &str, username: &str) -> Result<Vec<StoryItem>> {
-        let raw = self.client()?.get_stories(user_id, username).await?;
+        let raw = self.api.get_stories(user_id, username).await?;
         Ok(raw
             .iter()
             .map(|it| clean_story(it, Some(username)))
             .collect())
     }
 
-    /// Accounts the user follows (from the cookie session), paginated.
-    pub async fn following_list(&self, user_id: &str, limit: usize) -> Result<Vec<IgFollow>> {
-        self.friends(user_id, "following", limit).await
-    }
+    /// Accounts followed by `user_id` (requires a logged-in session).
+    pub async fn following(&self, user_id: &str, limit: usize) -> Result<Vec<Followee>> {
+        #[derive(Deserialize)]
+        struct Page {
+            #[serde(default)]
+            users: Vec<Entry>,
+            #[serde(default)]
+            big_list: bool,
+            next_max_id: Option<Value>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            #[serde(default)]
+            username: String,
+            full_name: Option<String>,
+            #[serde(default)]
+            is_private: bool,
+        }
 
-    async fn friends(&self, user_id: &str, kind: &str, limit: usize) -> Result<Vec<IgFollow>> {
-        let http = self.http()?;
-        let cookies = self.cookies_map();
-        let csrf = cookies.get("csrftoken").cloned();
-        let cookie_hdr = cookies
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        let mut out: Vec<IgFollow> = Vec::new();
+        let url = format!("{}/api/v1/friendships/{user_id}/following/", self.base_url);
+        let referer = format!("{}/", self.base_url);
+        let mut out = Vec::new();
         let mut max_id: Option<String> = None;
-        for _page in 0..20 {
-            let mut params: Vec<(String, String)> = vec![("count".to_string(), "100".to_string())];
-            if let Some(m) = &max_id {
-                params.push(("max_id".to_string(), m.clone()));
+        for page_no in 0..MAX_FOLLOWING_PAGES {
+            if page_no > 0 && !self.page_delay.is_zero() {
+                tokio::time::sleep(self.page_delay).await;
             }
-            let mut req = http
-                .get(format!(
-                    "{}/api/v1/friendships/{user_id}/{kind}/",
-                    self.base_url
-                ))
+            let mut params = vec![("count", "100".to_string())];
+            if let Some(m) = &max_id {
+                params.push(("max_id", m.clone()));
+            }
+            let mut req = self
+                .http
+                .get(&url)
                 .query(&params)
                 .header("X-IG-App-ID", instagram::IG_APP_ID)
                 .header("X-Requested-With", "XMLHttpRequest")
-                .header("Referer", "https://www.instagram.com/".to_string())
-                .header("Cookie", &cookie_hdr);
-            if let Some(c) = &csrf {
+                .header("Referer", &referer)
+                .header("Cookie", &self.cookie_header);
+            if let Some(c) = &self.csrf_token {
                 req = req.header("X-CSRFToken", c);
             }
-            let resp = req.send().await?;
+            let resp = req
+                .send()
+                .await
+                .map_err(wreq::Error::without_uri)
+                .context("requesting following list")?;
             let status = resp.status();
-            let data: Value = resp.json().await?;
-            if status != 200 {
-                let msg = data
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("error");
-                if status == 429 {
-                    bail!("rate limited (429), try again later");
-                }
-                bail!("friendships {kind} failed (HTTP {status}): {msg}");
+            let body = resp.text().await.context("reading following list")?;
+            if status.as_u16() == 429 {
+                bail!("Instagram rate limit (HTTP 429), try again later");
             }
-            if let Some(users) = data.get("users").and_then(|u| u.as_array()) {
-                for u in users {
-                    let username = u
-                        .get("username")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if username.is_empty() {
-                        continue;
-                    }
-                    out.push(IgFollow {
-                        username,
-                        full_name: u
-                            .get("full_name")
-                            .and_then(|x| x.as_str())
-                            .map(str::to_string),
-                        is_private: u
-                            .get("is_private")
-                            .and_then(|x| x.as_bool())
-                            .unwrap_or(false),
-                    });
-                    if out.len() >= limit {
-                        return Ok(out);
-                    }
+            if !status.is_success() {
+                let msg = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("message")?.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "unexpected response".into());
+                bail!("following list failed (HTTP {status}): {msg}");
+            }
+            let page: Page =
+                serde_json::from_str(&body).context("decoding following list response")?;
+            for u in page.users.into_iter().filter(|u| !u.username.is_empty()) {
+                out.push(Followee {
+                    username: u.username,
+                    full_name: u.full_name.filter(|n| !n.is_empty()),
+                    is_private: u.is_private,
+                });
+                if out.len() >= limit {
+                    return Ok(out);
                 }
             }
-            let more = data
-                .get("big_list")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false);
-            max_id = data
-                .get("next_max_id")
-                .and_then(|m| m.as_str())
-                .map(str::to_string);
-            if !more || max_id.is_none() {
+            max_id = page.next_max_id.and_then(|v| match v {
+                Value::String(s) => Some(s),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+            if !page.big_list || max_id.is_none() {
                 break;
-            }
-            if self.page_delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(self.page_delay_ms)).await;
             }
         }
         Ok(out)
     }
 
-    /// Download media bytes (CDN URLs).
-    pub async fn download(&self, url: &str) -> Result<Vec<u8>> {
+    /// Download media from the CDN, refusing bodies larger than `max_bytes`.
+    pub async fn download(&self, url: &str, max_bytes: usize) -> Result<Download> {
         let resp = self
-            .http()?
+            .http
             .get(url)
-            .header("Referer", "https://www.instagram.com/")
+            .header("Referer", CDN_REFERER)
             .send()
             .await
-            .with_context(|| format!("downloading {url:.80}"))?;
+            .map_err(wreq::Error::without_uri)
+            .context("downloading media")?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .with_context(|| format!("reading body of {url:.80}"))?;
         if !status.is_success() {
-            bail!("download failed (HTTP {status})");
+            bail!("media download failed (HTTP {status})");
         }
-        Ok(bytes.to_vec())
+        if resp
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Ok(Download::TooLarge);
+        }
+        let bytes = resp.bytes().await.context("reading media body")?;
+        if bytes.len() > max_bytes {
+            return Ok(Download::TooLarge);
+        }
+        Ok(Download::Bytes(bytes.to_vec()))
     }
 }
 
-/// Parse user-supplied cookies into a normalized `k=v; k2=v2` string.
-/// Accepts: raw pairs, Netscape cookies.txt content, or a Cookie-Editor
-/// table (rows like `|name|value|domain|path|expires|...|`).
-pub fn parse_cookies_input(input: &str) -> Result<String> {
-    let input = input.trim();
-    if input.is_empty() {
-        bail!("empty input");
+/// Read cookies from a config/CLI value: `file:<path>` loads the file, any
+/// other value is parsed directly.
+pub fn read_cookies(value: &str) -> Result<String> {
+    match value.strip_prefix("file:") {
+        Some(path) => {
+            let path = path.trim();
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("reading cookie file {path}"))?;
+            parse_cookies_input(&raw)
+        }
+        None => parse_cookies_input(value),
     }
+}
+
+/// Normalize user-supplied cookies into a `k=v; k2=v2` string.
+///
+/// Accepts raw pairs, Netscape `cookies.txt` content, or a Cookie-Editor
+/// style table (rows like `|name|value|domain|path|expires|...|`).
+pub fn parse_cookies_input(input: &str) -> Result<String> {
     let lines: Vec<&str> = input
         .lines()
         .map(str::trim)
@@ -246,88 +313,63 @@ pub fn parse_cookies_input(input: &str) -> Result<String> {
         bail!("empty input");
     }
 
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-
     let is_table = lines
         .iter()
         .any(|l| l.starts_with('|') && l.split('|').count() >= 7);
     let is_netscape = lines
         .iter()
-        .any(|l| !l.starts_with('#') && l.contains('\t') && l.split('\t').count() == 7);
+        .any(|l| !l.starts_with('#') && l.split('\t').count() == 7);
 
-    if is_table {
-        for line in &lines {
-            if !line.starts_with('|') {
-                continue;
-            }
-            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
-            if cells.len() < 3 {
-                continue;
-            }
-            let name = cells[1].trim_matches('"');
-            let value = cells[2].trim_matches('"');
-            if name.is_empty() || name.len() <= 2 || name.contains(' ') || value.is_empty() {
-                continue; // header row / junk
-            }
-            if seen.insert(name.to_string()) {
-                pairs.push((name.to_string(), value.to_string()));
-            }
-        }
+    let candidates: Vec<(String, String)> = if is_table {
+        lines
+            .iter()
+            .filter(|l| l.starts_with('|'))
+            .filter_map(|l| {
+                let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+                let name = cells.get(1)?.trim_matches('"');
+                let value = cells.get(2)?.trim_matches('"');
+                // Skip header/separator rows (`|---|`, `| Name |`).
+                (name.len() > 2 && !name.contains(' ') && !name.starts_with('-'))
+                    .then(|| (name.to_string(), value.to_string()))
+            })
+            .collect()
     } else if is_netscape {
-        for line in &lines {
-            if line.starts_with('#') {
-                continue;
-            }
-            let cells: Vec<&str> = line.split('\t').collect();
-            if cells.len() != 7 {
-                continue;
-            }
-            let (name, value) = (cells[5].trim(), cells[6].trim());
-            if name.is_empty() || value.is_empty() {
-                continue;
-            }
-            if seen.insert(name.to_string()) {
-                pairs.push((name.to_string(), value.to_string()));
-            }
-        }
+        lines
+            .iter()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| {
+                let cells: Vec<&str> = l.split('\t').collect();
+                (cells.len() == 7)
+                    .then(|| (cells[5].trim().to_string(), cells[6].trim().to_string()))
+            })
+            .collect()
     } else {
-        for chunk in lines.join(" ").split(';') {
-            let kv: Vec<&str> = chunk.splitn(2, '=').collect();
-            if kv.len() != 2 {
-                continue;
-            }
-            let name = kv[0].trim().trim_matches('"');
-            let value = kv[1].trim().trim_matches('"');
-            if name.is_empty() || value.is_empty() {
-                continue;
-            }
-            if seen.insert(name.to_string()) {
-                pairs.push((name.to_string(), value.to_string()));
-            }
-        }
-    }
+        lines
+            .join(" ")
+            .split(';')
+            .filter_map(|chunk| {
+                let (k, v) = chunk.split_once('=')?;
+                Some((
+                    k.trim().trim_matches('"').to_string(),
+                    v.trim().trim_matches('"').to_string(),
+                ))
+            })
+            .collect()
+    };
 
+    let mut seen = HashSet::new();
+    let pairs: Vec<String> = candidates
+        .into_iter()
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty() && seen.insert(k.clone()))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
     if pairs.is_empty() {
         bail!(
             "could not parse cookies — send them as 'k=v; k2=v2', a cookies.txt file, \
              or a cookie table"
         );
     }
-    let out = pairs
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    Ok(out)
-}
-
-/// `(ds_user_id, has_sessionid)` if present in the stored cookies.
-pub fn cookie_account(cookies: &str) -> (Option<String>, bool) {
-    let map = parse_cookies(cookies);
-    let id = map.get("ds_user_id").cloned();
-    let session = map.contains_key("sessionid");
-    (id, session)
+    Ok(pairs.join("; "))
 }
 
 #[cfg(test)]
@@ -336,7 +378,7 @@ mod tests {
 
     #[test]
     fn parse_kv_string() {
-        let out = parse_cookies_input(" a = 1; b=\"2 3\" ; c=4 ").unwrap();
+        let out = parse_cookies_input(" a = 1; b=\"2 3\" ; c=4 ; a=dup").unwrap();
         assert_eq!(out, "a=1; b=2 3; c=4");
     }
 
@@ -346,8 +388,7 @@ mod tests {
 .instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tAAAA\n\
 .instagram.com\tTRUE\t/\tFALSE\t123\tsessionid\tBBBB\n";
         let out = parse_cookies_input(raw).unwrap();
-        assert!(out.contains("csrftoken=AAAA"));
-        assert!(out.contains("sessionid=BBBB"));
+        assert_eq!(out, "csrftoken=AAAA; sessionid=BBBB");
     }
 
     #[test]
@@ -359,23 +400,33 @@ mod tests {
 |ds_user_id|98765432101|.instagram.com|/|2026-11-08T15:55:55.809Z|21||✓|None|||Medium|
 ";
         let out = parse_cookies_input(raw).unwrap();
-        assert!(out.contains("csrftoken=FAKEcsrftokenVALUE1234567890ab"));
-        assert!(out.contains("ds_user_id=98765432101"));
-        assert!(!out.contains("name"));
+        assert_eq!(
+            out,
+            "csrftoken=FAKEcsrftokenVALUE1234567890ab; ds_user_id=98765432101"
+        );
     }
 
     #[test]
     fn parse_rejects_junk() {
         assert!(parse_cookies_input("hello world").is_err());
         assert!(parse_cookies_input("").is_err());
+        assert!(parse_cookies_input("  \n ").is_err());
         assert!(parse_cookies_input("a=").is_err());
     }
 
     #[test]
-    fn cookie_account_extracts_id() {
-        let c = "ds_user_id=98765432101; sessionid=x%3Ay";
-        assert_eq!(cookie_account(c), (Some("98765432101".into()), true));
-        let c2 = "csrftoken=z";
-        assert_eq!(cookie_account(c2), (None, false));
+    fn cookie_identity() {
+        let id = CookieIdentity::of("ds_user_id=98765432101; sessionid=x%3Ay");
+        assert_eq!(id.user_id.as_deref(), Some("98765432101"));
+        assert!(id.is_complete());
+        let id = CookieIdentity::of("csrftoken=z");
+        assert_eq!(id, CookieIdentity::default());
+    }
+
+    #[test]
+    fn credentials_default_user_agent() {
+        let c = Credentials::anonymous();
+        assert!(c.is_anonymous());
+        assert_eq!(c.user_agent(), instagram::UA_DEFAULT);
     }
 }
