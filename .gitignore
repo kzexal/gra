@@ -1,11 +1,39 @@
-/target
+# Rust build artifacts
+target/
+
+# Python virtual environment & cache
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Secrets & local configuration (keep *.example tracked)
 gra.toml
+*cookies*.txt
+.env
+.env.*
+
+# Runtime database, media temp & logs
+data/
+tmp/
+output/
 *.db
 *.db-wal
 *.db-shm
-output
-data
+*.log
+
+# Playwright browser profiles & locks (contain live login sessions)
+fetcher/browser_profile/
+fetcher/browser_profile_*/
+fetcher/.*.lock
+
+# Docs / VitePress
+node_modules/
+**/.vitepress/dist/
+**/.vitepress/cache/
+
+# OS / Editor
 .DS_Store
-docs/node_modules
-docs/.vitepress/dist
-docs/.vitepress/cache
+Thumbs.db
+desktop.ini
+*.lnk
