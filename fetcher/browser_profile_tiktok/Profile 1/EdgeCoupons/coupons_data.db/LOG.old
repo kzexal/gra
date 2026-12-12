@@ -1,0 +1,5 @@
+2026/12/12-15:09:15.396 4e78 Creating DB D:\Igmonitor\fetcher\browser_profile_tiktok\Profile 1\EdgeCoupons/coupons_data.db since it was missing.
+2026/12/12-15:09:15.565 4e78 Reusing MANIFEST D:\Igmonitor\fetcher\browser_profile_tiktok\Profile 1\EdgeCoupons/coupons_data.db/MANIFEST-000001
+2026/12/12-15:09:16.162 4f8 Level-0 table #5: started
+2026/12/12-15:09:16.176 4f8 Level-0 table #5: 683273 bytes OK
+2026/12/12-15:09:16.206 4f8 Delete type=0 #3
