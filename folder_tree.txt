@@ -1,0 +1,62 @@
+﻿D:\Igmonitor/
+|-- fetcher/
+|   +-- .venv/ [bo qua]
+|-- gra/
+|   |-- .git/ [bo qua]
+|   |-- .github/
+|   |   +-- workflows/
+|   |       |-- ci.yml (0.6 KB)
+|   |       |-- docs.yml (1 KB)
+|   |       +-- publish.yml (1.4 KB)
+|   |-- docs/
+|   |   |-- .vitepress/
+|   |   |   |-- theme/
+|   |   |   +-- config.mts (1.9 KB)
+|   |   |-- guide/
+|   |   |   |-- architecture.md (3.9 KB)
+|   |   |   |-- bot-usage.md (4.5 KB)
+|   |   |   |-- cli.md (1.2 KB)
+|   |   |   |-- configuration.md (3.3 KB)
+|   |   |   |-- docker.md (1.5 KB)
+|   |   |   |-- faq.md (3.5 KB)
+|   |   |   +-- quick-start.md (3.6 KB)
+|   |   |-- public/
+|   |   |   |-- apple-touch-icon.png (31.5 KB)
+|   |   |   |-- favicon.ico (14.7 KB)
+|   |   |   |-- favicon.png (8.4 KB)
+|   |   |   |-- favicon.svg (1.4 KB)
+|   |   |   |-- favicon-mark.svg (1.2 KB)
+|   |   |   |-- logo.svg (1.4 KB)
+|   |   |   +-- scr.png (371.9 KB)
+|   |   |-- scripts/
+|   |   |   +-- gen-favicons.sh (0.9 KB)
+|   |   |-- index.md (3.2 KB)
+|   |   |-- package.json (0.2 KB)
+|   |   +-- package-lock.json (67.9 KB)
+|   |-- src/
+|   |   |-- bot/
+|   |   |   |-- callback.rs (8.3 KB)
+|   |   |   |-- mod.rs (32.3 KB)
+|   |   |   +-- views.rs (19.2 KB)
+|   |   |-- config.rs (12.2 KB)
+|   |   |-- db.rs (48.1 KB)
+|   |   |-- ig.rs (14.5 KB)
+|   |   |-- lib.rs (1 KB)
+|   |   |-- main.rs (6.1 KB)
+|   |   |-- poller.rs (11.3 KB)
+|   |   |-- render.rs (13.6 KB)
+|   |   |-- state.rs (4 KB)
+|   |   +-- tg.rs (16.8 KB)
+|   |-- target/ [bo qua]
+|   |-- tests/
+|   |   |-- integration.rs (26.4 KB)
+|   |   +-- live.rs (3.2 KB)
+|   |-- .dockerignore (0.1 KB)
+|   |-- .gitignore (0.1 KB)
+|   |-- Cargo.lock (56.4 KB)
+|   |-- Cargo.toml (1.3 KB)
+|   |-- Dockerfile (0.9 KB)
+|   |-- gra.toml (2.2 KB)
+|   |-- LICENSE (1.1 KB)
+|   +-- README.md (7.5 KB)
++-- tmp/

@@ -1,0 +1,8 @@
+2026/12/12-14:38:22.487 53bc Reusing MANIFEST D:\Igmonitor\fetcher\browser_profile\Default\Local Storage\leveldb/MANIFEST-000001
+2026/12/12-14:38:22.489 53bc Recovering log #17
+2026/12/12-14:38:22.490 53bc Level-0 table #19: started
+2026/12/12-14:38:22.499 53bc Level-0 table #19: 20417 bytes OK
+2026/12/12-14:38:22.500 53bc Recovering log #19
+2026/12/12-14:38:22.500 53bc Reusing old log D:\Igmonitor\fetcher\browser_profile\Default\Local Storage\leveldb/000019.log 
+2026/12/12-14:38:22.505 53bc Delete type=0 #17
+2026/12/12-14:38:22.505 53bc Delete type=2 #20

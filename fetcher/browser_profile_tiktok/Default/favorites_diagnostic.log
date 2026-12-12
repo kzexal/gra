@@ -1,0 +1,21 @@
+2026-12-12 08:03:53.445: [INFO] CurrentProfilePath: D:\Igmonitor\fetcher\browser_profile_tiktok\Default
+2026-12-12 08:03:53.445: [INFO] Profiles total count: 1
+2026-12-12 08:03:53.445: [INFO] Profile: name=Profile 1 path=D:\Igmonitor\fetcher\browser_profile_tiktok\Default lastActive=null
+2026-12-12 08:03:53.445: [INFO] LastUsedProfileDir: D:\Igmonitor\fetcher\browser_profile_tiktok\Default
+2026-12-12 08:03:53.445: [INFO] VisibilityChanged: 0
+2026-12-12 08:03:53.534: [INFO] OnDoneLoading sync enabled: 0
+2026-12-12 08:03:53.534: [INFO] BookmarkModelLoaded, ids_reassigned: 0
+2026-12-12 08:03:53.534: [INFO] BookmarksLoadDropped droppedNodes=0
+2026-12-12 08:03:53.534: [INFO] BookmarksSnapshot Startup total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1
+2026-12-12 08:07:57.548: [INFO] BookmarksSnapshot Shutdown total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1
+2026-12-12 08:08:04.925: [INFO] CurrentProfilePath: D:\Igmonitor\fetcher\browser_profile_tiktok\Default
+2026-12-12 08:08:04.925: [INFO] Profiles total count: 1
+2026-12-12 08:08:04.925: [INFO] Profile: name=Personal path=D:\Igmonitor\fetcher\browser_profile_tiktok\Default lastActive=2026-12-12T08:07:49.051Z
+2026-12-12 08:08:04.925: [INFO] LastUsedProfileDir: D:\Igmonitor\fetcher\browser_profile_tiktok\Default
+2026-12-12 08:08:04.925: [INFO] MostRecentlyActiveProfile: name=Personal path=D:\Igmonitor\fetcher\browser_profile_tiktok\Default lastActive=2026-12-12T08:07:49.051Z
+2026-12-12 08:08:04.925: [INFO] VisibilityChanged: 0
+2026-12-12 08:08:05.008: [INFO] OnDoneLoading sync enabled: 0
+2026-12-12 08:08:05.008: [INFO] BookmarkModelLoaded, ids_reassigned: 0
+2026-12-12 08:08:05.009: [INFO] BookmarksLoadDropped droppedNodes=0
+2026-12-12 08:08:05.009: [INFO] BookmarksSnapshot Startup total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1
+2026-12-12 08:09:20.530: [INFO] BookmarksSnapshot Shutdown total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1

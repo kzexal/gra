@@ -1,0 +1,23 @@
+2026-12-12 08:09:14.768: [INFO] CurrentProfilePath: D:\Igmonitor\fetcher\browser_profile_tiktok\Profile 1
+2026-12-12 08:09:14.768: [INFO] Profiles total count: 2
+2026-12-12 08:09:14.768: [INFO] Profile: name=Profile 2 path=D:\Igmonitor\fetcher\browser_profile_tiktok\Profile 1 lastActive=2026-12-12T08:09:14.734Z
+2026-12-12 08:09:14.768: [INFO] Profile: name=Profile 1 path=D:\Igmonitor\fetcher\browser_profile_tiktok\Default lastActive=2026-12-12T08:09:09.910Z
+2026-12-12 08:09:14.768: [INFO] LastUsedProfileDir: D:\Igmonitor\fetcher\browser_profile_tiktok\Profile 1
+2026-12-12 08:09:14.768: [INFO] MostRecentlyActiveProfile: name=Profile 2 path=D:\Igmonitor\fetcher\browser_profile_tiktok\Profile 1 lastActive=2026-12-12T08:09:14.734Z
+2026-12-12 08:09:14.768: [INFO] OnDoneLoading sync enabled: 0
+2026-12-12 08:09:14.768: [INFO] BookmarkModelLoaded, ids_reassigned: 0
+2026-12-12 08:09:14.768: [INFO] BookmarksLoadDropped droppedNodes=0
+2026-12-12 08:09:14.768: [INFO] BookmarksSnapshot Startup total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1
+2026-12-12 08:09:20.560: [INFO] BookmarksSnapshot Shutdown total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1
+2026-12-12 08:09:27.126: [INFO] CurrentProfilePath: D:\Igmonitor\fetcher\browser_profile_tiktok\Profile 1
+2026-12-12 08:09:27.126: [INFO] Profiles total count: 2
+2026-12-12 08:09:27.126: [INFO] Profile: name=Personal 2 path=D:\Igmonitor\fetcher\browser_profile_tiktok\Profile 1 lastActive=2026-12-12T08:09:17.894Z
+2026-12-12 08:09:27.126: [INFO] Profile: name=Profile 1 path=D:\Igmonitor\fetcher\browser_profile_tiktok\Default lastActive=2026-12-12T08:09:17.642Z
+2026-12-12 08:09:27.126: [INFO] LastUsedProfileDir: D:\Igmonitor\fetcher\browser_profile_tiktok\Profile 1
+2026-12-12 08:09:27.126: [INFO] MostRecentlyActiveProfile: name=Personal 2 path=D:\Igmonitor\fetcher\browser_profile_tiktok\Profile 1 lastActive=2026-12-12T08:09:17.894Z
+2026-12-12 08:09:27.126: [INFO] VisibilityChanged: 0
+2026-12-12 08:09:27.203: [INFO] OnDoneLoading sync enabled: 0
+2026-12-12 08:09:27.203: [INFO] BookmarkModelLoaded, ids_reassigned: 0
+2026-12-12 08:09:27.203: [INFO] BookmarksLoadDropped droppedNodes=0
+2026-12-12 08:09:27.203: [INFO] BookmarksSnapshot Startup total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1
+2026-12-12 08:13:34.173: [INFO] BookmarksSnapshot Shutdown total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1
